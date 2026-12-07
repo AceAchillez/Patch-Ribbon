@@ -1,5 +1,14 @@
-import { useEffect, useMemo, useState } from 'react';
-import { Grid3x3, Save, ShieldAlert, Sliders, Trash2 } from 'lucide-react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  Grid3x3,
+  Power,
+  RotateCcw,
+  Save,
+  Settings,
+  ShieldAlert,
+  Sliders,
+  Trash2,
+} from 'lucide-react';
 import { bridge } from './bridge';
 import { MatrixView } from './components/MatrixView';
 import { SimpleView } from './components/SimpleView';
@@ -8,9 +17,17 @@ import { TraceDrawer } from './components/TraceDrawer';
 import type { AudioApp, AudioEndpoint, EngineState, SnapshotSlot } from './types';
 
 const INITIAL_STATE: EngineState = {
+  revision: 0,
   panicMute: false,
-  anySolo: false,
+  restoreOnLaunch: true,
+  canUndo: false,
+  undoLabel: '',
+  activeSceneSlot: 0,
+  sceneModified: false,
+  mmcssActive: false,
+  globalHotkeyActive: true,
   engineSampleRate: 48000,
+  saveError: '',
   apps: [],
   inputs: [],
   outputs: [],
@@ -27,8 +44,18 @@ export function App() {
   const [state, setState] = useState<EngineState>(INITIAL_STATE);
   const [mode, setMode] = useState<'simple' | 'matrix'>('simple');
   const [selectedRouteId, setSelectedRouteId] = useState<string | null>(null);
+  const [lastDestId, setLastDestId] = useState('');
   const [editingSnap, setEditingSnap] = useState<SnapshotSlot | null>(null);
   const [snapNameDraft, setSnapNameDraft] = useState('');
+  const [showSettings, setShowSettings] = useState(false);
+  const [toastMsg, setToastMsg] = useState<string | null>(null);
+  const toastTimerRef = useRef<number>(0);
+
+  const triggerUndoToast = useCallback((msg: string) => {
+    setToastMsg(msg);
+    window.clearTimeout(toastTimerRef.current);
+    toastTimerRef.current = window.setTimeout(() => setToastMsg(null), 5000);
+  }, []);
 
   useEffect(() => {
     return bridge.subscribeState((next) => {
@@ -40,58 +67,98 @@ export function App() {
     });
   }, []);
 
-  // Studio keyboard shortcuts (Ctrl+M = switch mode, Alt+M = Panic Mute)
+  // Studio keyboard shortcuts: Ctrl+Z Undo, Ctrl+M mode, Alt+M Safe Mute, Alt+1..6 Recall, Escape close modals
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setEditingSnap(null);
+        setShowSettings(false);
+        return;
+      }
       if (e.target instanceof HTMLInputElement || e.target instanceof HTMLSelectElement) return;
-      if (e.altKey && e.key.toLowerCase() === 'm') {
+      if (e.ctrlKey && !e.shiftKey && e.key.toLowerCase() === 'z') {
+        if (state.canUndo) {
+          e.preventDefault();
+          bridge.undo();
+          setToastMsg(null);
+        }
+      } else if (e.altKey && e.key.toLowerCase() === 'm') {
         e.preventDefault();
         bridge.setPanicMute(!state.panicMute);
       } else if (e.ctrlKey && e.key.toLowerCase() === 'm') {
         e.preventDefault();
         setMode((m) => (m === 'simple' ? 'matrix' : 'simple'));
+      } else if (e.altKey && e.key >= '1' && e.key <= '6') {
+        const slot = Number(e.key);
+        const snap = state.snapshots.find((s) => s.slot === slot);
+        if (snap?.populated) {
+          e.preventDefault();
+          bridge.recallSnapshot(slot);
+          triggerUndoToast(`Recalled ${snap.name}`);
+        }
+      } else if (e.ctrlKey && e.shiftKey && e.key >= '1' && e.key <= '6') {
+        const slot = Number(e.key);
+        const snap = state.snapshots.find((s) => s.slot === slot);
+        if (snap) {
+          e.preventDefault();
+          setEditingSnap(snap);
+          setSnapNameDraft(snap.name);
+        }
       }
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [state.panicMute]);
+  }, [state.canUndo, state.panicMute, state.snapshots, triggerUndoToast]);
 
-  const defaultOutput = useMemo(
-    () => state.outputs.find((o) => o.isDefault) ?? state.outputs[0],
-    [state.outputs],
-  );
+  const targetOutput = useMemo(() => {
+    if (lastDestId && state.outputs.some((o) => o.id === lastDestId)) {
+      return state.outputs.find((o) => o.id === lastDestId);
+    }
+    return state.outputs.find((o) => o.isDefault) ?? state.outputs[0];
+  }, [lastDestId, state.outputs]);
 
   const selectedRoute = useMemo(
     () => state.routes.find((r) => r.id === selectedRouteId) ?? state.routes[0],
     [state.routes, selectedRouteId],
   );
 
-  const runningCount = state.routes.filter((r) => r.state === 'running').length;
-  const anyClip = state.routes.some((r) => r.clipped);
+  const runningCount = state.routes.filter(
+    (r) => r.state === 'running' || r.state === 'no_signal',
+  ).length;
+  const anyClip =
+    state.routes.some((r) => r.clipped) || state.outputs.some((o) => Boolean(o.busClipped));
 
   const handleQuickAddApp = (app: AudioApp) => {
-    // Prefer an output that isn't the app's original playback endpoint to prevent double monitoring
-    const preferredDest =
-      state.outputs.find((o) => o.id !== app.endpointId) ?? defaultOutput;
-    if (!preferredDest) return;
+    if (!targetOutput) return;
     bridge.addRoute({
       sourceKind: 'app',
       sourcePid: app.pid,
       sourceExe: app.exe,
+      sourceIdentityKey: app.identityKey,
       sourceName: app.name,
-      destEndpointId: preferredDest.id,
-      destName: preferredDest.name,
+      destEndpointId: targetOutput.id,
+      destName: targetOutput.name,
     });
   };
 
   const handleQuickAddInput = (input: AudioEndpoint) => {
-    if (!defaultOutput) return;
+    if (!targetOutput) return;
     bridge.addRoute({
       sourceKind: 'capture',
       sourceEndpointId: input.id,
       sourceName: input.name,
-      destEndpointId: defaultOutput.id,
-      destName: defaultOutput.name,
+      destEndpointId: targetOutput.id,
+      destName: targetOutput.name,
+    });
+  };
+
+  const handleQuickAddSystem = () => {
+    if (!targetOutput) return;
+    bridge.addRoute({
+      sourceKind: 'system',
+      sourceName: 'System Audio (All Apps)',
+      destEndpointId: targetOutput.id,
+      destName: targetOutput.name,
     });
   };
 
@@ -101,7 +168,7 @@ export function App() {
   };
 
   return (
-    <div className="app-shell">
+    <div className={`app-shell ${state.panicMute ? 'safe-muted' : ''}`}>
       {/* Top Studio Console Bar */}
       <header className="topbar">
         <div className="topbar-left">
@@ -151,37 +218,78 @@ export function App() {
             </button>
           </div>
 
-          {/* 6 Snapshot Slots */}
-          <div
-            className="snapshots-bar"
-            title="Click a lit slot to recall · Click an empty slot or right-click any slot to save current patch"
-          >
+          {/* 6 Named Scene Keys + Explicit Save Button */}
+          <div className="snapshots-bar" aria-label="Routing scene snapshots">
             <span className="snap-label">Scenes</span>
-            {state.snapshots.map((slot) => (
-              <button
-                key={slot.slot}
-                className={`snap-slot ${slot.populated ? 'populated' : ''}`}
-                title={
-                  slot.populated
-                    ? `${slot.name} (${slot.routeCount} routes) — Click to recall, right-click to overwrite/clear`
-                    : `Slot ${slot.slot} (Empty) — Click to save current routes`
-                }
-                onClick={() => {
-                  if (slot.populated) bridge.recallSnapshot(slot.slot);
-                  else openSnapEditor(slot);
-                }}
-                onContextMenu={(e) => {
-                  e.preventDefault();
-                  openSnapEditor(slot);
-                }}
-              >
-                {slot.slot}
-              </button>
-            ))}
+            {state.snapshots.map((slot) => {
+              const isActive = state.activeSceneSlot === slot.slot;
+              const label = slot.populated
+                ? `${slot.slot}:${slot.name.slice(0, 8)}`
+                : `${slot.slot}`;
+              return (
+                <button
+                  key={slot.slot}
+                  className={`snap-slot ${slot.populated ? 'populated' : ''} ${
+                    isActive ? 'active-scene' : ''
+                  }`}
+                  aria-label={
+                    slot.populated
+                      ? `Recall scene ${slot.slot}: ${slot.name} (${slot.routeCount} routes)`
+                      : `Save to empty scene slot ${slot.slot}`
+                  }
+                  title={
+                    slot.populated
+                      ? `${slot.name} (${slot.routeCount} routes) — Click to recall (Alt+${slot.slot}), Shift+click or right-click to edit`
+                      : `Slot ${slot.slot} (Empty) — Click to save current patch`
+                  }
+                  onClick={(e) => {
+                    if (e.shiftKey || !slot.populated) openSnapEditor(slot);
+                    else {
+                      bridge.recallSnapshot(slot.slot);
+                      triggerUndoToast(`Recalled ${slot.name}`);
+                    }
+                  }}
+                  onContextMenu={(e) => {
+                    e.preventDefault();
+                    openSnapEditor(slot);
+                  }}
+                >
+                  <span>{label}</span>
+                  {isActive && state.sceneModified && <span className="snap-mod-dot" title="Modified" />}
+                </button>
+              );
+            })}
+            <button
+              className="snap-save-trigger"
+              aria-label="Save current routes to a scene slot"
+              title="Save current routes to a scene slot"
+              onClick={() => {
+                const target =
+                  state.snapshots.find((s) => s.slot === state.activeSceneSlot) ??
+                  state.snapshots.find((s) => !s.populated) ??
+                  state.snapshots[0];
+                openSnapEditor(target);
+              }}
+            >
+              <Save size={13} />
+            </button>
           </div>
         </div>
 
         <div className="topbar-right">
+          {state.canUndo && (
+            <button
+              className="btn-ghost"
+              title={`Undo: ${state.undoLabel} (Ctrl+Z)`}
+              onClick={() => {
+                bridge.undo();
+                setToastMsg(null);
+              }}
+            >
+              <RotateCcw size={13} /> Undo
+            </button>
+          )}
+
           <div className="vfd-readout" title="Audio engine status">
             <span
               className={`vfd-led ${
@@ -191,17 +299,27 @@ export function App() {
             <span>{(state.engineSampleRate / 1000).toFixed(1)} kHz</span>
             <span>·</span>
             <span>
-              {runningCount} / {state.routes.length} live
+              {runningCount}/{state.routes.length} live
             </span>
           </div>
 
           <button
             className={`panic-btn ${state.panicMute ? 'engaged' : ''}`}
-            title="Instant Safe Mute for all Patch Ribbon outputs (Alt+M)"
+            aria-pressed={state.panicMute}
+            title="Instant Safe Mute for all Patch Ribbon outputs (Global: Ctrl+Alt+Shift+M, In-app: Alt+M)"
             onClick={() => bridge.setPanicMute(!state.panicMute)}
           >
             <ShieldAlert size={14} />
-            {state.panicMute ? 'Muted (Safe)' : 'Safe Mute'}
+            {state.panicMute ? 'Safe Muted' : 'Safe Mute'}
+          </button>
+
+          <button
+            className="btn-ghost"
+            aria-label="Settings and Quit"
+            title="Settings & Quit"
+            onClick={() => setShowSettings(true)}
+          >
+            <Settings size={14} />
           </button>
         </div>
       </header>
@@ -212,9 +330,10 @@ export function App() {
           apps={state.apps}
           inputs={state.inputs}
           routes={state.routes}
-          defaultOutput={defaultOutput}
+          targetOutput={targetOutput}
           onQuickAddApp={handleQuickAddApp}
           onQuickAddInput={handleQuickAddInput}
+          onQuickAddSystem={handleQuickAddSystem}
         />
 
         <main className="workspace">
@@ -225,7 +344,10 @@ export function App() {
               outputs={state.outputs}
               routes={state.routes}
               selectedRouteId={selectedRouteId}
+              lastDestId={lastDestId}
+              onSelectDest={setLastDestId}
               onSelectRoute={setSelectedRouteId}
+              onTriggerUndoToast={triggerUndoToast}
             />
           ) : (
             <MatrixView
@@ -233,18 +355,48 @@ export function App() {
               inputs={state.inputs}
               outputs={state.outputs}
               routes={state.routes}
+              selectedRouteId={selectedRouteId}
               onSelectRoute={setSelectedRouteId}
+              onTriggerUndoToast={triggerUndoToast}
             />
           )}
         </main>
       </div>
 
       {/* Bottom Signal Trace Bar */}
-      <TraceDrawer route={selectedRoute} routeCount={state.routes.length} anyClip={anyClip} />
+      <TraceDrawer
+        route={selectedRoute}
+        routeCount={state.routes.length}
+        mmcssActive={state.mmcssActive}
+        anyClip={anyClip}
+        saveError={state.saveError}
+      />
 
-      {/* Snapshot Save / Overwrite Modal */}
+      {/* Non-blocking 5s Undo Toast */}
+      {toastMsg && state.canUndo && (
+        <div className="undo-toast" role="status" aria-live="polite">
+          <span>{toastMsg}</span>
+          <button
+            className="btn-alert-action"
+            onClick={() => {
+              bridge.undo();
+              setToastMsg(null);
+            }}
+          >
+            Undo (Ctrl+Z)
+          </button>
+        </div>
+      )}
+
+      {/* Scene Save / Overwrite Modal */}
       {editingSnap && (
-        <div className="popover-backdrop" onClick={() => setEditingSnap(null)}>
+        <div
+          className="popover-backdrop"
+          role="dialog"
+          aria-modal="true"
+          aria-label={`Save scene slot ${editingSnap.slot}`}
+          onClick={() => setEditingSnap(null)}
+        >
           <div className="popover-card" onClick={(e) => e.stopPropagation()}>
             <h3>Scene Slot {editingSnap.slot}</h3>
             <div style={{ fontSize: 12, color: 'var(--text-secondary)' }}>
@@ -253,8 +405,18 @@ export function App() {
             </div>
             <input
               className="text-input"
+              aria-label="Scene name"
               value={snapNameDraft}
               onChange={(e) => setSnapNameDraft(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter') {
+                  bridge.saveSnapshot(
+                    editingSnap.slot,
+                    snapNameDraft.trim() || `Scene ${editingSnap.slot}`,
+                  );
+                  setEditingSnap(null);
+                }
+              }}
               placeholder="Scene name (e.g. Stream, Mastering, Call)"
               autoFocus
             />
@@ -279,13 +441,81 @@ export function App() {
                 <button
                   className="btn-primary"
                   onClick={() => {
-                    bridge.saveSnapshot(editingSnap.slot, snapNameDraft.trim() || `Scene ${editingSnap.slot}`);
+                    bridge.saveSnapshot(
+                      editingSnap.slot,
+                      snapNameDraft.trim() || `Scene ${editingSnap.slot}`,
+                    );
                     setEditingSnap(null);
                   }}
                 >
                   <Save size={13} /> Save Scene
                 </button>
               </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Settings & Quit Modal */}
+      {showSettings && (
+        <div
+          className="popover-backdrop"
+          role="dialog"
+          aria-modal="true"
+          aria-label="Patch Ribbon settings"
+          onClick={() => setShowSettings(false)}
+        >
+          <div className="popover-card" onClick={(e) => e.stopPropagation()}>
+            <h3>Patch Ribbon Settings</h3>
+
+            <label className="setting-row" style={{ cursor: 'pointer' }}>
+              <div>
+                <div style={{ fontWeight: 600 }}>Restore last workspace on launch</div>
+                <div style={{ fontSize: 11, color: 'var(--text-secondary)' }}>
+                  Starts with Safe Mute engaged so speakers never blast on boot.
+                </div>
+              </div>
+              <input
+                type="checkbox"
+                checked={state.restoreOnLaunch}
+                onChange={(e) => bridge.setRestoreOnLaunch(e.target.checked)}
+              />
+            </label>
+
+            <div className="setting-row">
+              <div>
+                <div style={{ fontWeight: 600 }}>Global Safe Mute Hotkey</div>
+                <div className="mono" style={{ fontSize: 11, color: 'var(--text-secondary)' }}>
+                  Ctrl+Alt+Shift+M
+                </div>
+              </div>
+              <span
+                className="mono"
+                style={{
+                  fontSize: 11,
+                  color: state.globalHotkeyActive ? 'var(--accent)' : 'var(--warn)',
+                }}
+              >
+                {state.globalHotkeyActive ? 'ACTIVE' : 'IN USE BY OS'}
+              </span>
+            </div>
+
+            <div style={{ fontSize: 11.5, color: 'var(--text-secondary)' }}>
+              Closing the window hides Patch Ribbon to the Windows system tray while keeping live
+              audio routes running.
+            </div>
+
+            <div style={{ display: 'flex', justifyContent: 'space-between', gap: 8 }}>
+              <button
+                className="btn-ghost"
+                style={{ borderColor: 'var(--danger-border)', color: 'var(--danger)' }}
+                onClick={() => bridge.quitApp()}
+              >
+                <Power size={13} /> Quit Patch Ribbon
+              </button>
+              <button className="btn-primary" onClick={() => setShowSettings(false)}>
+                Done
+              </button>
             </div>
           </div>
         </div>

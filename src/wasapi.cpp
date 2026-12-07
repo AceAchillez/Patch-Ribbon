@@ -6,6 +6,7 @@
 #include <endpointvolume.h>
 #include <functiondiscoverykeys_devpkey.h>
 #include <ksmedia.h>
+#include <tlhelp32.h>
 #include <wrl/implements.h>
 
 #include <algorithm>
@@ -13,6 +14,7 @@
 #include <cwchar>
 #include <cwctype>
 #include <limits>
+#include <unordered_map>
 
 namespace patch_ribbon {
 namespace {
@@ -20,6 +22,138 @@ constexpr PROPERTYKEY kPkeyAudioEngineDeviceFormat = {
     {0xf19f064d, 0x082c, 0x4e27, {0xbc, 0x73, 0x68, 0x82, 0xa1, 0xbb, 0x8e, 0x4c}},
     0
 };
+
+std::wstring toLowerWide(std::wstring_view s) {
+    std::wstring out(s);
+    std::transform(out.begin(), out.end(), out.begin(), [](wchar_t c) { return static_cast<wchar_t>(std::towlower(c)); });
+    return out;
+}
+
+bool containsIgnoreCase(std::wstring_view haystack, std::wstring_view needle) {
+    return toLowerWide(haystack).find(toLowerWide(needle)) != std::wstring::npos;
+}
+
+bool isLauncherOrSystemHost(std::wstring_view exeLower) {
+    static constexpr std::wstring_view kDeny[] = {
+        L"explorer.exe", L"steam.exe", L"epicgameslauncher.exe", L"battle.net.exe",
+        L"eadesktop.exe", L"upc.exe", L"galaxyclient.exe", L"cmd.exe", L"powershell.exe",
+        L"pwsh.exe", L"wt.exe", L"conhost.exe", L"svchost.exe", L"services.exe",
+        L"wininit.exe", L"csrss.exe", L"runtimebroker.exe", L"applicationframehost.exe",
+        L"sihost.exe", L"taskhostw.exe", L"wmiprvse.exe"
+    };
+    for (const auto d : kDeny) {
+        if (exeLower == d) return true;
+    }
+    return false;
+}
+
+bool isHelperHost(std::wstring_view exeLower) {
+    return exeLower == L"msedgewebview2.exe";
+}
+
+bool processCreationTime(DWORD pid, ULONGLONG& outTime) {
+    Handle h(OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid));
+    if (!h) return false;
+    FILETIME create{}, exit{}, kernel{}, user{};
+    if (!GetProcessTimes(h.get(), &create, &exit, &kernel, &user)) return false;
+    ULARGE_INTEGER li{};
+    li.LowPart = create.dwLowDateTime;
+    li.HighPart = create.dwHighDateTime;
+    outTime = li.QuadPart;
+    return true;
+}
+
+struct ProcNodeInfo {
+    DWORD parentPid = 0;
+    std::wstring exeLower;
+};
+
+std::unordered_map<DWORD, ProcNodeInfo> snapshotProcesses() {
+    std::unordered_map<DWORD, ProcNodeInfo> map;
+    Handle snap(CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0));
+    if (!snap) return map;
+    PROCESSENTRY32W entry{};
+    entry.dwSize = sizeof(entry);
+    if (!Process32FirstW(snap.get(), &entry)) return map;
+    do {
+        map[entry.th32ProcessID] = {entry.th32ParentProcessID, toLowerWide(entry.szExeFile)};
+    } while (Process32NextW(snap.get(), &entry));
+    return map;
+}
+
+// Creation-time validated ancestor walk to find the true app root PID without climbing into launchers.
+DWORD resolveVerifiedRootPid(DWORD pid, const std::unordered_map<DWORD, ProcNodeInfo>& procs,
+    std::wstring& outResolvedExePath, std::wstring& outResolvedExeName) {
+    auto it = procs.find(pid);
+    if (it == procs.end()) return pid;
+
+    const std::wstring startExe = it->second.exeLower;
+    const bool startIsHelper = isHelperHost(startExe);
+    DWORD bestPid = pid;
+    ULONGLONG childCreate = 0;
+    if (!processCreationTime(pid, childCreate)) return pid;
+
+    DWORD cur = pid;
+    for (int depth = 0; depth < 16; ++depth) {
+        auto cit = procs.find(cur);
+        if (cit == procs.end()) break;
+        const DWORD parent = cit->second.parentPid;
+        if (parent == 0 || parent == cur) break;
+        auto pit = procs.find(parent);
+        if (pit == procs.end()) break;
+        if (isLauncherOrSystemHost(pit->second.exeLower)) break;
+
+        ULONGLONG parentCreate = 0;
+        if (!processCreationTime(parent, parentCreate) || parentCreate > childCreate) {
+            break; // Guard against PID reuse
+        }
+
+        if (pit->second.exeLower == startExe) {
+            bestPid = parent;
+            childCreate = parentCreate;
+            cur = parent;
+            continue;
+        }
+        // Unwind WebView2 helper hosts one hop to their actual hosting app
+        if (startIsHelper && !isHelperHost(pit->second.exeLower)) {
+            bestPid = parent;
+            Handle ph(OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, parent));
+            if (ph) {
+                outResolvedExePath = processFullPath(ph.get());
+                outResolvedExeName = processName(ph.get());
+            }
+            break;
+        }
+        break;
+    }
+    return bestPid;
+}
+
+WAVEFORMATEXTENSIBLE makeExtensibleFloat(WORD channels, unsigned rate, DWORD channelMask) {
+    WAVEFORMATEXTENSIBLE wf{};
+    wf.Format.wFormatTag = WAVE_FORMAT_EXTENSIBLE;
+    wf.Format.nChannels = channels;
+    wf.Format.nSamplesPerSec = rate;
+    wf.Format.wBitsPerSample = 32;
+    wf.Format.nBlockAlign = static_cast<WORD>(channels * sizeof(float));
+    wf.Format.nAvgBytesPerSec = rate * wf.Format.nBlockAlign;
+    wf.Format.cbSize = sizeof(WAVEFORMATEXTENSIBLE) - sizeof(WAVEFORMATEX);
+    wf.Samples.wValidBitsPerSample = 32;
+    wf.dwChannelMask = channelMask;
+    wf.SubFormat = KSDATAFORMAT_SUBTYPE_IEEE_FLOAT;
+    return wf;
+}
+
+DWORD extractChannelMask(const WAVEFORMATEX& format) {
+    if (format.wFormatTag == WAVE_FORMAT_EXTENSIBLE &&
+        format.cbSize >= sizeof(WAVEFORMATEXTENSIBLE) - sizeof(WAVEFORMATEX)) {
+        return reinterpret_cast<const WAVEFORMATEXTENSIBLE&>(format).dwChannelMask;
+    }
+    if (format.nChannels == 1) return SPEAKER_FRONT_CENTER;
+    if (format.nChannels == 2) return SPEAKER_FRONT_LEFT | SPEAKER_FRONT_RIGHT;
+    return 0;
+}
+
 class Activation final : public Microsoft::WRL::RuntimeClass<
     Microsoft::WRL::RuntimeClassFlags<Microsoft::WRL::ClassicCom>,
     IActivateAudioInterfaceCompletionHandler, Microsoft::WRL::FtmBase> {
@@ -118,7 +252,7 @@ std::wstring queryVersionString(const std::wstring& exePath, const wchar_t* fiel
     }
     return {};
 }
-}
+} // namespace
 
 void check(HRESULT result, const wchar_t* action) {
     if (FAILED(result)) throw AudioError{action, result};
@@ -130,10 +264,60 @@ std::wstring describe(const AudioError& error) {
     return std::wstring(error.action) + L" (" + code + L")";
 }
 
+std::wstring friendlyAudioError(HRESULT code, const wchar_t* action) {
+    switch (code) {
+    case AUDCLNT_E_DEVICE_INVALIDATED:
+    case AUDCLNT_E_RESOURCES_INVALIDATED:
+        return L"Audio device disconnected or changed format — waiting to reconnect.";
+    case AUDCLNT_E_DEVICE_IN_USE:
+        return L"Device is in exclusive use by another app — close it or pick another output.";
+    case AUDCLNT_E_UNSUPPORTED_FORMAT:
+        return L"Device format is unsupported for this route — check Windows Sound sample rate.";
+    case AUDCLNT_E_SERVICE_NOT_RUNNING:
+        return L"Windows Audio service stopped — waiting for it to resume.";
+    case E_ACCESSDENIED:
+        return L"Access denied capturing this process (it may be elevated or protected).";
+    case HRESULT_FROM_WIN32(ERROR_TIMEOUT):
+        return L"Timed out activating Windows audio stream — retrying automatically.";
+    default:
+        return describe(AudioError{action, code});
+    }
+}
+
 bool endpointLost(HRESULT result) {
     return result == AUDCLNT_E_DEVICE_INVALIDATED || result == AUDCLNT_E_RESOURCES_INVALIDATED ||
         result == AUDCLNT_E_ENDPOINT_CREATE_FAILED || result == AUDCLNT_E_SERVICE_NOT_RUNNING ||
         result == HRESULT_FROM_WIN32(ERROR_NOT_FOUND) || result == E_NOTFOUND;
+}
+
+bool isRetryableAudioError(HRESULT result) {
+    if (endpointLost(result)) return true;
+    return result == AUDCLNT_E_DEVICE_IN_USE ||
+        result == HRESULT_FROM_WIN32(ERROR_TIMEOUT) ||
+        result == AUDCLNT_E_CPUUSAGE_EXCEEDED ||
+        result == AUDCLNT_E_OUT_OF_ORDER;
+}
+
+bool isFloatFormat(const WAVEFORMATEX& format) {
+    if (format.wBitsPerSample != 32) return false;
+    if (format.wFormatTag == WAVE_FORMAT_IEEE_FLOAT) return true;
+    if (format.wFormatTag == WAVE_FORMAT_EXTENSIBLE &&
+        format.cbSize >= sizeof(WAVEFORMATEXTENSIBLE) - sizeof(WAVEFORMATEX)) {
+        const auto& ext = reinterpret_cast<const WAVEFORMATEXTENSIBLE&>(format);
+        return ext.SubFormat == KSDATAFORMAT_SUBTYPE_IEEE_FLOAT;
+    }
+    return false;
+}
+
+bool isVirtualEndpointName(std::wstring_view name) {
+    return containsIgnoreCase(name, L"vb-audio") ||
+        containsIgnoreCase(name, L"vb-cable") ||
+        containsIgnoreCase(name, L"cable in") ||
+        containsIgnoreCase(name, L"cable out") ||
+        containsIgnoreCase(name, L"voicemeeter") ||
+        containsIgnoreCase(name, L"virtual") ||
+        containsIgnoreCase(name, L"omnibus") ||
+        containsIgnoreCase(name, L"loopback");
 }
 
 Apartment::Apartment(DWORD coinit) {
@@ -201,6 +385,7 @@ Endpoint readEndpoint(IMMDevice* device, bool isCapture, const std::wstring& def
         }
         PropVariantClear(&fmtProp);
     }
+    endpoint.isVirtual = isVirtualEndpointName(endpoint.name);
     return endpoint;
 }
 
@@ -233,6 +418,36 @@ std::wstring processName(HANDLE process) {
     return slash == std::wstring::npos ? full : full.substr(slash + 1);
 }
 
+// Resilient identity key: strips Squirrel `app-1.2.3` and MSIX version folder segments so
+// app updates keep matching the same identity key.
+std::wstring normalizeAppIdentity(const std::wstring& exePath, const std::wstring& exeName) {
+    if (exePath.empty()) return toLowerWide(exeName);
+    std::wstring low = toLowerWide(exePath);
+    std::wstring out;
+    std::size_t pos = 0;
+    while (pos < low.size()) {
+        std::size_t sep = low.find_first_of(L"\\/", pos);
+        std::wstring seg = (sep == std::wstring::npos) ? low.substr(pos) : low.substr(pos, sep - pos);
+        // Strip Squirrel `app-1.0.xxxx` version directory
+        if (seg.rfind(L"app-", 0) == 0 && seg.size() > 4 && std::iswdigit(seg[4])) {
+            seg = L"app-*";
+        }
+        // Strip MSIX `Publisher.Name_1.2.3.4_x64__hash` version segment
+        if (low.find(L"\\windowsapps\\") != std::wstring::npos && seg.find(L'_') != std::wstring::npos) {
+            const auto firstUs = seg.find(L'_');
+            const auto lastUs = seg.rfind(L"__");
+            if (lastUs != std::wstring::npos && firstUs < lastUs) {
+                seg = seg.substr(0, firstUs) + seg.substr(lastUs);
+            }
+        }
+        if (!out.empty()) out.push_back(L'\\');
+        out += seg;
+        if (sep == std::wstring::npos) break;
+        pos = sep + 1;
+    }
+    return out;
+}
+
 std::wstring friendlyAppName(const std::wstring& exePath, const std::wstring& fallbackExe,
     const std::wstring& sessionDisplayName) {
     if (!sessionDisplayName.empty() && sessionDisplayName[0] != L'@' &&
@@ -247,8 +462,7 @@ std::wstring friendlyAppName(const std::wstring& exePath, const std::wstring& fa
     }
     std::wstring clean = fallbackExe;
     if (clean.size() > 4) {
-        std::wstring tail = clean.substr(clean.size() - 4);
-        std::transform(tail.begin(), tail.end(), tail.begin(), [](wchar_t c) { return static_cast<wchar_t>(std::towlower(c)); });
+        std::wstring tail = toLowerWide(clean.substr(clean.size() - 4));
         if (tail == L".exe") clean.resize(clean.size() - 4);
     }
     if (!clean.empty()) clean[0] = static_cast<wchar_t>(std::towupper(clean[0]));
@@ -259,6 +473,7 @@ std::vector<Session> listSessions(IMMDeviceEnumerator* enumerator) {
     const auto collection = devices(enumerator, DEVICE_STATE_ACTIVE, eRender);
     UINT count = 0;
     check(collection->GetCount(&count), L"Count playback devices");
+    const auto procs = snapshotProcesses();
     std::vector<Session> sessions;
     const DWORD selfPid = GetCurrentProcessId();
     for (UINT index = 0; index < count; ++index) {
@@ -285,6 +500,14 @@ std::vector<Session> listSessions(IMMDeviceEnumerator* enumerator) {
             s.pid = pid;
             s.exePath = processFullPath(process.get());
             s.app = processName(process.get());
+
+            std::wstring resolvedPath = s.exePath;
+            std::wstring resolvedExe = s.app;
+            s.rootPid = resolveVerifiedRootPid(pid, procs, resolvedPath, resolvedExe);
+            if (!resolvedPath.empty()) s.exePath = resolvedPath;
+            if (!resolvedExe.empty()) s.app = resolvedExe;
+            s.identityKey = normalizeAppIdentity(s.exePath, s.app);
+
             s.endpoint = endpoint.name;
             s.endpointId = endpoint.id;
             s.active = (state == AudioSessionStateActive);
@@ -374,13 +597,13 @@ ComPtr<IAudioClient> endpointClient(IMMDevice* device) {
     return client;
 }
 
-ComPtr<IAudioClient> activateProcessCapture(DWORD pid, HANDLE stopEvent) {
+static ComPtr<IAudioClient> activateLoopbackWithMode(DWORD pid, PROCESS_LOOPBACK_MODE mode, HANDLE stopEvent) {
     auto handler = Microsoft::WRL::Make<Activation>(makeEvent());
     if (!handler) check(E_OUTOFMEMORY, L"Allocate capture activation");
     AUDIOCLIENT_ACTIVATION_PARAMS parameters{};
     parameters.ActivationType = AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK;
     parameters.ProcessLoopbackParams.TargetProcessId = pid;
-    parameters.ProcessLoopbackParams.ProcessLoopbackMode = PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE;
+    parameters.ProcessLoopbackParams.ProcessLoopbackMode = mode;
     PROPVARIANT property{};
     property.vt = VT_BLOB;
     property.blob.cbSize = sizeof(parameters);
@@ -398,6 +621,14 @@ ComPtr<IAudioClient> activateProcessCapture(DWORD pid, HANDLE stopEvent) {
     default: check(HRESULT_FROM_WIN32(GetLastError()), L"Wait for process loopback"); break;
     }
     return {};
+}
+
+ComPtr<IAudioClient> activateProcessCapture(DWORD pid, HANDLE stopEvent) {
+    return activateLoopbackWithMode(pid, PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE, stopEvent);
+}
+
+ComPtr<IAudioClient> activateSystemLoopbackCapture(HANDLE stopEvent) {
+    return activateLoopbackWithMode(GetCurrentProcessId(), PROCESS_LOOPBACK_MODE_EXCLUDE_TARGET_PROCESS_TREE, stopEvent);
 }
 
 WAVEFORMATEX captureFormat() {
@@ -441,14 +672,43 @@ Renderer::Renderer(IMMDevice* device, unsigned requestedRate, REFERENCE_TIME dur
     : client(endpointClient(device)), renderRate(requestedRate) {
     const auto mix = getMixFormat(client.Get());
     mixRate = mix->nSamplesPerSec;
-    if (allowMultichannel && mix->nChannels > 2 && mix->wBitsPerSample == 32) {
-        renderRate = mix->nSamplesPerSec;
-        renderChannels = mix->nChannels;
-        check(client->Initialize(AUDCLNT_SHAREMODE_SHARED,
-            AUDCLNT_STREAMFLAGS_EVENTCALLBACK | AUDCLNT_STREAMFLAGS_NOPERSIST,
-            duration, 0, mix.get(), nullptr), L"Initialize multichannel output");
+
+    if (allowMultichannel) {
+        const WORD ch = std::max<WORD>(1, mix->nChannels);
+        const bool mixIsTargetFloat = isFloatFormat(*mix) && mix->nSamplesPerSec == requestedRate;
+        HRESULT hr = E_FAIL;
+
+        if (mixIsTargetFloat) {
+            // Bit-transparent path: device already runs at requested 48 kHz IEEE float
+            renderRate = mix->nSamplesPerSec;
+            renderChannels = ch;
+            hr = client->Initialize(AUDCLNT_SHAREMODE_SHARED,
+                AUDCLNT_STREAMFLAGS_EVENTCALLBACK | AUDCLNT_STREAMFLAGS_NOPERSIST,
+                duration, 0, mix.get(), nullptr);
+        } else {
+            // Request 48 kHz IEEE float preserving device channel count & channel mask via WASAPI AUTOCONVERTPCM
+            const DWORD mask = extractChannelMask(*mix);
+            WAVEFORMATEXTENSIBLE ext = makeExtensibleFloat(ch, requestedRate, mask);
+            renderRate = requestedRate;
+            renderChannels = ch;
+            hr = client->Initialize(AUDCLNT_SHAREMODE_SHARED,
+                AUDCLNT_STREAMFLAGS_EVENTCALLBACK | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM |
+                AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY | AUDCLNT_STREAMFLAGS_NOPERSIST,
+                duration, 0, reinterpret_cast<const WAVEFORMATEX*>(&ext), nullptr);
+
+            if (FAILED(hr) && isFloatFormat(*mix)) {
+                // WASAPI requires a fresh IAudioClient after a failed Initialize call
+                client = endpointClient(device);
+                renderRate = mix->nSamplesPerSec;
+                renderChannels = ch;
+                hr = client->Initialize(AUDCLNT_SHAREMODE_SHARED,
+                    AUDCLNT_STREAMFLAGS_EVENTCALLBACK | AUDCLNT_STREAMFLAGS_NOPERSIST,
+                    duration, 0, mix.get(), nullptr);
+            }
+        }
+        check(hr, L"Initialize selected output");
     } else {
-        if (!allowMultichannel && !isStereo(*mix)) {
+        if (!isStereo(*mix)) {
             check(AUDCLNT_E_UNSUPPORTED_FORMAT, L"Select an output with a stereo Windows mix format");
         }
         renderChannels = 2;
@@ -457,8 +717,10 @@ Renderer::Renderer(IMMDevice* device, unsigned requestedRate, REFERENCE_TIME dur
             AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY |
             AUDCLNT_STREAMFLAGS_NOPERSIST, duration, 0, &format, nullptr), L"Initialize selected output");
     }
+
     check(client->SetEventHandle(event.get()), L"Set output event");
     check(client->GetBufferSize(&bufferFrames), L"Read output buffer size");
+    client->GetStreamLatency(&streamLatency);
     check(client->GetService(IID_PPV_ARGS(&render)), L"Get output buffer service");
 }
 
@@ -483,23 +745,35 @@ UINT32 Renderer::available() const {
 CaptureDevice::CaptureDevice(IMMDevice* device, unsigned targetRate)
     : client(endpointClient(device)), rate(targetRate) {
     const auto mix = getMixFormat(client.Get());
-    const WORD desiredChannels = mix->nChannels >= 2 ? 2 : 1;
-    const WORD bytesPerFrame = desiredChannels * sizeof(float);
-    WAVEFORMATEX format{WAVE_FORMAT_IEEE_FLOAT, desiredChannels, targetRate,
-        targetRate * bytesPerFrame, bytesPerFrame, 32, 0};
-    HRESULT hr = client->Initialize(AUDCLNT_SHAREMODE_SHARED,
-        AUDCLNT_STREAMFLAGS_EVENTCALLBACK | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM |
-        AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY,
-        lowLatencyRenderDuration, 0, &format, nullptr);
-    if (SUCCEEDED(hr)) {
-        channels = desiredChannels;
-        rate = targetRate;
-    } else {
-        channels = mix->nChannels;
+    const WORD ch = std::max<WORD>(1, mix->nChannels);
+    const bool mixIsTargetFloat = isFloatFormat(*mix) && mix->nSamplesPerSec == targetRate;
+    HRESULT hr = E_FAIL;
+
+    if (mixIsTargetFloat) {
+        channels = ch;
         rate = mix->nSamplesPerSec;
-        check(client->Initialize(AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
-            lowLatencyRenderDuration, 0, mix.get(), nullptr), L"Initialize capture device");
+        hr = client->Initialize(AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
+            lowLatencyRenderDuration, 0, mix.get(), nullptr);
+    } else {
+        const DWORD mask = extractChannelMask(*mix);
+        WAVEFORMATEXTENSIBLE ext = makeExtensibleFloat(ch, targetRate, mask);
+        channels = ch;
+        rate = targetRate;
+        hr = client->Initialize(AUDCLNT_SHAREMODE_SHARED,
+            AUDCLNT_STREAMFLAGS_EVENTCALLBACK | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM |
+            AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY,
+            lowLatencyRenderDuration, 0, reinterpret_cast<const WAVEFORMATEX*>(&ext), nullptr);
+
+        if (FAILED(hr) && isFloatFormat(*mix)) {
+            // Fresh IAudioClient for native mix fallback
+            client = endpointClient(device);
+            channels = ch;
+            rate = mix->nSamplesPerSec;
+            hr = client->Initialize(AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
+                lowLatencyRenderDuration, 0, mix.get(), nullptr);
+        }
     }
+    check(hr, L"Initialize capture device");
     check(client->SetEventHandle(event.get()), L"Set capture event");
     check(client->GetBufferSize(&bufferFrames), L"Read capture buffer size");
     check(client->GetService(IID_PPV_ARGS(&capture)), L"Get capture buffer service");

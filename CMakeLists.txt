@@ -56,8 +56,11 @@ add_custom_command(TARGET patch-ribbon-desktop POST_BUILD
 add_executable(patch-ribbon-signal tests/signal.cpp)
 target_link_libraries(patch-ribbon-signal PRIVATE patch-ribbon-wasapi)
 
+add_executable(patch-ribbon-unit tests/unit.cpp)
+target_link_libraries(patch-ribbon-unit PRIVATE patch-ribbon-wasapi)
+
 if(MSVC)
-  foreach(target patch-ribbon-wasapi patch-ribbon patch-ribbon-desktop patch-ribbon-signal)
+  foreach(target patch-ribbon-wasapi patch-ribbon patch-ribbon-desktop patch-ribbon-signal patch-ribbon-unit)
     target_compile_options(${target} PRIVATE /W4 /permissive- /utf-8)
   endforeach()
 endif()

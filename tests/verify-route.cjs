@@ -3,9 +3,9 @@ const { mkdirSync, createWriteStream } = require('node:fs');
 const path = require('node:path');
 const { setTimeout: delay } = require('node:timers/promises');
 
-const [donor, output, bin = 'build/Release', logDir = 'build/verification', mode = 'route'] = process.argv.slice(2);
+const [donor, output, bin = 'build/Release', logDir = 'build/verification', mode = 'engine'] = process.argv.slice(2);
 if (!donor || !output || donor.toLowerCase() === output.toLowerCase()) {
-    console.error('Usage: node tests/verify-route.cjs "<original output ID>" "<test output ID>" [bin] [logDir]');
+    console.error('Usage: node tests/verify-route.cjs "<original output ID>" "<test output ID>" [bin] [logDir] [engine|route|sum]');
     process.exit(2);
 }
 
@@ -74,24 +74,39 @@ async function verify() {
     }
 
     const donorProbe = execute('donor', 'patch-ribbon-signal', ['probe', donor, '9']);
-    const route = execute('route', 'patch-ribbon', [mode, String(selected.child.pid), output, '12']);
+    const routeArgs = mode === 'sum'
+        ? ['sum', String(selected.child.pid), String(decoy.child.pid), output, '12']
+        : [mode, String(selected.child.pid), output, '12'];
+    const route = execute('route', 'patch-ribbon', routeArgs);
     await delay(2000);
     const outputProbe = execute('output', 'patch-ribbon-signal', ['probe', output, '7']);
     const donorWindows = windows(await completed(donorProbe));
     const routeLog = await completed(route);
     const outputWindows = windows(await completed(outputProbe));
-    if (!routeLog.includes('Routing to ') || !routeLog.includes('Route stopped.')) {
-        throw new Error('Route did not report start and stop');
+    if (!routeLog.includes('Routing to ') && !routeLog.includes('Summing ')) {
+        throw new Error('Route did not report start');
+    }
+    if (!routeLog.includes('Route stopped.') && !routeLog.includes('Sum stopped.')) {
+        throw new Error('Route did not report stop');
     }
     if (donorWindows.length < 5 || !donorWindows.every((window) => correctlyMapped(window) &&
         window[4] > minimum && window[7] > minimum)) {
         throw new Error('Donor probe did not confirm all four tags throughout the overlapping measurement');
     }
-    if (outputWindows.length < 5 || !outputWindows.every((window) => correctlyMapped(window) && isolated(window))) {
-        throw new Error('Output probe did not verify stereo identity and app isolation in every measured window');
+    if (mode === 'sum') {
+        const summedMapped = (w) => correctlyMapped(w) && correctlyMapped(w.slice(4));
+        if (outputWindows.length < 5 || !outputWindows.every(summedMapped)) {
+            throw new Error('Sum output probe did not verify all four summed tags and stereo separation in every window');
+        }
+        console.log(`PASS [sum] ${donorWindows.length} donor windows and ${outputWindows.length} destination windows`);
+        console.log('Both sources summed onto destination with all 4 tags present and >=30 dB L/R channel separation.');
+    } else {
+        if (outputWindows.length < 5 || !outputWindows.every((window) => correctlyMapped(window) && isolated(window))) {
+            throw new Error('Output probe did not verify stereo identity and app isolation in every measured window');
+        }
+        console.log(`PASS [${mode}] ${donorWindows.length} donor windows and ${outputWindows.length} destination windows`);
+        console.log('Both selected channels mapped and opposite-channel and decoy tags suppressed by at least 30 dB.');
     }
-    console.log(`PASS ${donorWindows.length} donor windows and ${outputWindows.length} destination windows`);
-    console.log('Both selected channels mapped and opposite-channel and decoy tags suppressed by at least 30 dB.');
 }
 
 verify().catch((error) => {

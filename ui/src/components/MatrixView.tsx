@@ -1,23 +1,47 @@
-import { useState } from 'react';
-import { AppWindow, Layers, Mic, SlidersHorizontal } from 'lucide-react';
+import { useEffect, useMemo, useState } from 'react';
+import { AppWindow, Globe, Layers, Mic, SlidersHorizontal } from 'lucide-react';
 import { bridge } from '../bridge';
-import type { AudioApp, AudioEndpoint, RouteItem } from '../types';
+import type { AudioApp, AudioEndpoint, InputChannelMode, RouteItem } from '../types';
 
 interface MatrixViewProps {
   apps: AudioApp[];
   inputs: AudioEndpoint[];
   outputs: AudioEndpoint[];
   routes: RouteItem[];
+  selectedRouteId: string | null;
   onSelectRoute: (id: string) => void;
+  onTriggerUndoToast: (msg: string) => void;
 }
 
 interface MatrixColumn {
   key: string;
-  endpoint: AudioEndpoint;
-  label: string;
-  sub: string;
+  endpointId: string;
+  endpointName: string;
+  offline: boolean;
+  channels: number;
+  sampleRate: number;
+  pairLabel: string;
   chL: number;
   chR: number;
+}
+
+interface DeviceGroup {
+  id: string;
+  name: string;
+  offline: boolean;
+  cols: MatrixColumn[];
+}
+
+interface SourceRow {
+  key: string;
+  kind: 'app' | 'capture' | 'system';
+  name: string;
+  sub: string;
+  offline: boolean;
+  icon: string;
+  app?: AudioApp;
+  input?: AudioEndpoint;
+  offlineRoute?: RouteItem;
 }
 
 export function MatrixView({
@@ -25,108 +49,218 @@ export function MatrixView({
   inputs,
   outputs,
   routes,
+  selectedRouteId,
   onSelectRoute,
+  onTriggerUndoToast,
 }: MatrixViewProps) {
   const [expandMultichannel, setExpandMultichannel] = useState(false);
-  const [inspectRouteId, setInspectRouteId] = useState<string | null>(null);
+  const [hoverRow, setHoverRow] = useState<string | null>(null);
+  const [hoverCol, setHoverCol] = useState<string | null>(null);
+  const [, setIconTick] = useState(0);
 
-  // Build destination columns (stereo pairs by default, or expanded pairs for multichannel interfaces)
-  const columns: MatrixColumn[] = [];
-  for (const out of outputs) {
-    if (expandMultichannel && out.channels > 2) {
-      const pairs = Math.min(8, Math.ceil(out.channels / 2));
-      for (let p = 0; p < pairs; p++) {
-        const chL = p * 2;
-        const chR = Math.min(out.channels - 1, p * 2 + 1);
-        columns.push({
-          key: `${out.id}:${chL}-${chR}`,
-          endpoint: out,
-          label: out.name,
-          sub: `Ch ${chL + 1}–${chR + 1} · ${(out.sampleRate / 1000).toFixed(1)}k`,
-          chL,
-          chR,
+  useEffect(() => bridge.subscribeIcons(() => setIconTick((t) => t + 1)), []);
+
+  // Build destination device groups — RETAIN offline routed outputs so they never vanish!
+  const deviceGroups = useMemo<DeviceGroup[]>(() => {
+    const knownIds = new Set(outputs.map((o) => o.id));
+    const allEndpoints: Array<{ ep: AudioEndpoint; offline: boolean }> = outputs.map((ep) => ({
+      ep,
+      offline: false,
+    }));
+    for (const r of routes) {
+      if (!knownIds.has(r.destEndpointId)) {
+        knownIds.add(r.destEndpointId);
+        allEndpoints.push({
+          offline: true,
+          ep: {
+            id: r.destEndpointId,
+            name: r.destName || 'Offline Output',
+            channels: Math.max(2, r.destChR + 1),
+            sampleRate: r.sampleRate || 48000,
+            isDefault: false,
+            isVirtual: false,
+          },
         });
       }
-    } else {
-      columns.push({
-        key: `${out.id}:0-1`,
-        endpoint: out,
-        label: out.name,
-        sub: `${out.channels}ch · ${(out.sampleRate / 1000).toFixed(1)}k`,
-        chL: 0,
-        chR: 1,
-      });
     }
-  }
 
-  type SourceRow =
-    | { key: string; kind: 'app'; app: AudioApp }
-    | { key: string; kind: 'capture'; input: AudioEndpoint };
+    return allEndpoints.map(({ ep, offline }) => {
+      const cols: MatrixColumn[] = [];
+      if (expandMultichannel && ep.channels > 2) {
+        const pairCount = Math.ceil(ep.channels / 2);
+        for (let p = 0; p < pairCount; p++) {
+          const chL = p * 2;
+          const chR = chL + 1 < ep.channels ? chL + 1 : chL; // Clean mono column for odd channel counts
+          cols.push({
+            key: `${ep.id}:${chL}-${chR}`,
+            endpointId: ep.id,
+            endpointName: ep.name,
+            offline,
+            channels: ep.channels,
+            sampleRate: ep.sampleRate,
+            pairLabel: chL === chR ? `Ch ${chL + 1} (M)` : `Ch ${chL + 1}–${chR + 1}`,
+            chL,
+            chR,
+          });
+        }
+      } else {
+        cols.push({
+          key: `${ep.id}:0-1`,
+          endpointId: ep.id,
+          endpointName: ep.name,
+          offline,
+          channels: ep.channels,
+          sampleRate: ep.sampleRate,
+          pairLabel: offline
+            ? 'Offline'
+            : `${ep.channels}ch · ${(ep.sampleRate / 1000).toFixed(1)}k`,
+          chL: 0,
+          chR: ep.channels === 1 ? 0 : 1,
+        });
+      }
+      return { id: ep.id, name: ep.name, offline, cols };
+    });
+  }, [outputs, routes, expandMultichannel]);
 
-  const rows: SourceRow[] = [
-    ...apps.map((app) => ({ key: `app:${app.pid}`, kind: 'app' as const, app })),
-    ...inputs.map((input) => ({ key: `cap:${input.id}`, kind: 'capture' as const, input })),
-  ];
+  const flatCols = useMemo(() => deviceGroups.flatMap((g) => g.cols), [deviceGroups]);
 
-  const findRoute = (row: SourceRow, col: MatrixColumn): RouteItem | undefined =>
-    routes.find((r) => {
+  // Build source rows — RETAIN offline / waiting routed apps & inputs so they stay inspectable & unpatchable!
+  const rows = useMemo<SourceRow[]>(() => {
+    const list: SourceRow[] = [
+      {
+        key: 'sys:all',
+        kind: 'system',
+        name: 'System Audio (All Apps)',
+        sub: 'SYSTEM LOOPBACK',
+        offline: false,
+        icon: '',
+      },
+      ...apps.map((app) => ({
+        key: `app:${app.identityKey || app.pid}`,
+        kind: 'app' as const,
+        name: app.name,
+        sub: app.active ? 'APP · PLAYING' : 'APP · IDLE',
+        offline: false,
+        icon: bridge.getIcon(app.exePath),
+        app,
+      })),
+      ...inputs.map((input) => ({
+        key: `cap:${input.id}`,
+        kind: 'capture' as const,
+        name: input.name,
+        sub: `INPUT · ${input.channels}ch`,
+        offline: false,
+        icon: '',
+        input,
+      })),
+    ];
+
+    const presentKeys = new Set(list.map((r) => r.key));
+    for (const r of routes) {
+      const k =
+        r.sourceKind === 'system'
+          ? 'sys:all'
+          : r.sourceKind === 'capture'
+            ? `cap:${r.sourceEndpointId}`
+            : `app:${r.sourceIdentityKey || r.sourcePid}`;
+      if (!presentKeys.has(k)) {
+        presentKeys.add(k);
+        list.push({
+          key: k,
+          kind: r.sourceKind,
+          name: r.sourceName || r.sourceExe || 'Offline Source',
+          sub: r.sourceKind === 'app' ? 'WAITING FOR APP' : 'INPUT OFFLINE',
+          offline: true,
+          icon: '',
+          offlineRoute: r,
+        });
+      }
+    }
+    return list;
+  }, [apps, inputs, routes]);
+
+  const matchingRoutes = (row: SourceRow, col: MatrixColumn): RouteItem[] =>
+    routes.filter((r) => {
       const matchSrc =
-        row.kind === 'app'
-          ? r.sourceKind === 'app' && r.sourcePid === row.app.pid
-          : r.sourceKind === 'capture' && r.sourceEndpointId === row.input.id;
-      return (
-        matchSrc &&
-        r.destEndpointId === col.endpoint.id &&
-        r.destChL === col.chL &&
-        r.destChR === col.chR
-      );
+        row.kind === 'system'
+          ? r.sourceKind === 'system'
+          : row.kind === 'app'
+            ? r.sourceKind === 'app' &&
+              ((row.app &&
+                ((r.sourceIdentityKey && r.sourceIdentityKey === row.app.identityKey) ||
+                  r.sourcePid === row.app.pid)) ||
+                (row.offlineRoute && r.id === row.offlineRoute.id))
+            : r.sourceKind === 'capture' &&
+              r.sourceEndpointId === (row.input?.id ?? row.offlineRoute?.sourceEndpointId);
+      if (!matchSrc || r.destEndpointId !== col.endpointId) return false;
+      if (!expandMultichannel) return true; // Aggregate all pairs on collapsed device
+      return r.destChL === col.chL && r.destChR === col.chR;
     });
 
-  const toggleCrosspoint = (row: SourceRow, col: MatrixColumn) => {
-    const existing = findRoute(row, col);
-    if (existing) {
-      bridge.removeRoute(existing.id);
-      if (inspectRouteId === existing.id) setInspectRouteId(null);
+  const handleCellClick = (row: SourceRow, col: MatrixColumn) => {
+    const matches = matchingRoutes(row, col);
+    if (matches.length > 0) {
+      // Select into docked inspector instead of silently deleting on first click if multiple/offline
+      if (selectedRouteId === matches[0].id && matches.length === 1) {
+        bridge.removeRoute(matches[0].id);
+        onTriggerUndoToast(`Unpatched ${matches[0].sourceName} → ${col.endpointName}`);
+      } else {
+        onSelectRoute(matches[0].id);
+      }
       return;
     }
-    if (row.kind === 'app') {
+    if (row.offline || col.offline) return;
+
+    if (row.kind === 'system') {
+      bridge.addRoute({
+        sourceKind: 'system',
+        sourceName: 'System Audio (All Apps)',
+        destEndpointId: col.endpointId,
+        destName: col.endpointName,
+        destChL: col.chL,
+        destChR: col.chR,
+      });
+    } else if (row.kind === 'app' && row.app) {
       bridge.addRoute({
         sourceKind: 'app',
         sourcePid: row.app.pid,
         sourceExe: row.app.exe,
+        sourceIdentityKey: row.app.identityKey,
         sourceName: row.app.name,
-        destEndpointId: col.endpoint.id,
-        destName: col.endpoint.name,
+        destEndpointId: col.endpointId,
+        destName: col.endpointName,
         destChL: col.chL,
         destChR: col.chR,
       });
-    } else {
+    } else if (row.kind === 'capture' && row.input) {
       bridge.addRoute({
         sourceKind: 'capture',
         sourceEndpointId: row.input.id,
         sourceName: row.input.name,
-        destEndpointId: col.endpoint.id,
-        destName: col.endpoint.name,
+        destEndpointId: col.endpointId,
+        destName: col.endpointName,
         destChL: col.chL,
         destChR: col.chR,
       });
     }
   };
 
-  const inspected = routes.find((r) => r.id === inspectRouteId) ?? null;
+  const inspected = routes.find((r) => r.id === selectedRouteId) ?? routes[0] ?? null;
 
   return (
-    <div className="workspace-scroll">
+    <div className="workspace-scroll" role="tabpanel" aria-label="Channel routing matrix view">
       <div className="matrix-toolbar">
         <div>
           <div style={{ fontWeight: 700, fontSize: 14 }}>Channel Routing Matrix</div>
-          <div style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>
-            Left-click any crosspoint jack to patch or unpatch · Right-click an active jack to trim gain, mute, or swap L/R.
+          <div style={{ fontSize: 12, color: 'var(--text-secondary)' }}>
+            Click an empty jack to patch · Click an active jack to inspect (click again to unpatch,{' '}
+            <code>Ctrl+Z</code> to undo).
           </div>
         </div>
         <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
           <button
-            className={`btn-ghost ${expandMultichannel ? 'accent-on' : ''}`}
+            className="btn-ghost"
+            aria-pressed={expandMultichannel}
             style={
               expandMultichannel
                 ? { borderColor: 'var(--accent)', color: 'var(--accent)', background: 'var(--accent-dim)' }
@@ -137,181 +271,270 @@ export function MatrixView({
             <Layers size={13} /> {expandMultichannel ? 'Multichannel Expanded' : 'Expand Multichannel'}
           </button>
           {routes.length > 0 && (
-            <button className="btn-ghost" onClick={() => bridge.clearAllRoutes()}>
+            <button
+              className="btn-ghost"
+              onClick={() => {
+                bridge.clearAllRoutes();
+                onTriggerUndoToast('Cleared matrix');
+              }}
+            >
               Clear Matrix
             </button>
           )}
         </div>
       </div>
 
-      <div className="matrix-wrap">
-        <table className="matrix-table">
-          <thead>
-            <tr>
-              <th className="matrix-corner">
-                <span className="section-kicker">Sources ↓ &nbsp;/&nbsp; Outputs →</span>
-              </th>
-              {columns.map((col) => (
-                <th key={col.key} className="matrix-col-hdr" title={col.endpoint.name}>
-                  <div className="matrix-col-name">{col.label}</div>
-                  <div className="matrix-col-sub">{col.sub}</div>
-                </th>
-              ))}
-            </tr>
-          </thead>
-          <tbody>
-            {rows.length === 0 ? (
-              <tr>
-                <td
-                  colSpan={Math.max(2, columns.length + 1)}
-                  style={{ padding: 32, textAlign: 'center', color: 'var(--text-muted)' }}
-                >
-                  Start playback in an app or connect a microphone to populate the matrix.
-                </td>
-              </tr>
-            ) : (
-              rows.map((row) => (
-                <tr key={row.key}>
-                  <td className="matrix-row-hdr">
-                    <div className="matrix-row-inner">
-                      <div className="source-icon" style={{ width: 24, height: 24 }}>
-                        {row.kind === 'capture' ? (
-                          <Mic size={13} />
-                        ) : row.app.icon ? (
-                          <img src={row.app.icon} alt="" style={{ width: 16, height: 16 }} />
-                        ) : (
-                          <AppWindow size={13} />
-                        )}
-                      </div>
-                      <div style={{ minWidth: 0, flex: 1 }}>
-                        <div className="source-name" style={{ fontSize: 12 }}>
-                          {row.kind === 'app' ? row.app.name : row.input.name}
-                        </div>
-                        <div className="source-sub mono" style={{ fontSize: 9.5 }}>
-                          {row.kind === 'app'
-                            ? `APP · PID ${row.app.pid}`
-                            : `INPUT · ${row.input.channels}ch`}
-                        </div>
-                      </div>
-                    </div>
-                  </td>
-                  {columns.map((col) => {
-                    const activeRoute = findRoute(row, col);
-                    return (
-                      <td
-                        key={col.key}
-                        className="matrix-cell"
-                        onClick={() => toggleCrosspoint(row, col)}
-                        onContextMenu={(e) => {
-                          e.preventDefault();
-                          if (activeRoute) {
-                            onSelectRoute(activeRoute.id);
-                            setInspectRouteId(activeRoute.id);
-                          }
-                        }}
-                      >
-                        <button
-                          className={`jack-btn ${
-                            activeRoute
-                              ? activeRoute.muted
-                                ? 'muted'
-                                : 'active'
-                              : ''
-                          }`}
-                          title={
-                            activeRoute
-                              ? `${activeRoute.sourceName} → ${col.label} (${activeRoute.gainDb.toFixed(1)} dB)\nClick to unpatch · Right-click to inspect`
-                              : `Patch to ${col.label} (${col.sub})`
-                          }
+      <div className="matrix-layout">
+        <div className="matrix-main">
+          <div className="matrix-wrap">
+            <table className="matrix-table" role="grid" aria-label="Audio routing crosspoint matrix">
+              <thead>
+                {expandMultichannel ? (
+                  <>
+                    <tr>
+                      <th className="matrix-corner" rowSpan={2}>
+                        <span className="section-kicker">Sources ↓ / Outputs →</span>
+                      </th>
+                      {deviceGroups.map((g) => (
+                        <th
+                          key={g.id}
+                          colSpan={g.cols.length}
+                          className="matrix-group-hdr"
+                          title={g.name}
                         >
-                          <span className="jack-core" />
-                          {activeRoute && Math.abs(activeRoute.gainDb) >= 0.5 && (
-                            <span className="jack-gain-tag">
-                              {activeRoute.gainDb > 0 ? '+' : ''}
-                              {Math.round(activeRoute.gainDb)}
-                            </span>
+                          {g.name}
+                          {g.offline ? ' (Offline)' : ''}
+                        </th>
+                      ))}
+                    </tr>
+                    <tr>
+                      {flatCols.map((col) => (
+                        <th key={col.key} className="matrix-col-hdr">
+                          <div className="matrix-col-sub">{col.pairLabel}</div>
+                        </th>
+                      ))}
+                    </tr>
+                  </>
+                ) : (
+                  <tr>
+                    <th className="matrix-corner">
+                      <span className="section-kicker">Sources ↓ / Outputs →</span>
+                    </th>
+                    {flatCols.map((col) => (
+                      <th
+                        key={col.key}
+                        className="matrix-col-hdr single-row"
+                        title={col.endpointName}
+                      >
+                        <div className="matrix-col-name">{col.endpointName}</div>
+                        <div className="matrix-col-sub">{col.pairLabel}</div>
+                      </th>
+                    ))}
+                  </tr>
+                )}
+              </thead>
+              <tbody>
+                {rows.map((row) => (
+                  <tr key={row.key}>
+                    <td className={`matrix-row-hdr ${row.offline ? 'offline-row' : ''}`}>
+                      <div className="matrix-row-inner">
+                        <div className="source-icon" style={{ width: 22, height: 22 }}>
+                          {row.kind === 'capture' ? (
+                            <Mic size={12} />
+                          ) : row.kind === 'system' ? (
+                            <Globe size={12} />
+                          ) : row.icon ? (
+                            <img src={row.icon} alt="" style={{ width: 15, height: 15 }} />
+                          ) : (
+                            <AppWindow size={12} />
                           )}
-                        </button>
-                      </td>
-                    );
-                  })}
-                </tr>
-              ))
-            )}
-          </tbody>
-        </table>
-      </div>
+                        </div>
+                        <div style={{ minWidth: 0, flex: 1 }}>
+                          <div className="source-name" style={{ fontSize: 12 }}>
+                            {row.name}
+                          </div>
+                          <div className="source-sub mono" style={{ fontSize: 10 }}>
+                            {row.sub}
+                          </div>
+                        </div>
+                      </div>
+                    </td>
+                    {flatCols.map((col) => {
+                      const matches = matchingRoutes(row, col);
+                      const primary = matches[0];
+                      const isCross = hoverRow === row.key || hoverCol === col.key;
+                      let stateCls = '';
+                      if (primary) {
+                        if (primary.state === 'error') stateCls = 'fault';
+                        else if (
+                          primary.state === 'waiting_app' ||
+                          primary.state === 'waiting_output' ||
+                          primary.state === 'channel_unavailable' ||
+                          primary.state === 'retrying'
+                        )
+                          stateCls = 'warn';
+                        else if (primary.state === 'muted' || primary.state === 'solo_suppressed')
+                          stateCls = 'muted';
+                        else stateCls = 'active';
+                      }
+                      const isSelected = Boolean(primary && primary.id === selectedRouteId);
 
-      {/* Crosspoint Quick Inspector Modal */}
-      {inspected && (
-        <div className="popover-backdrop" onClick={() => setInspectRouteId(null)}>
-          <div className="popover-card" onClick={(e) => e.stopPropagation()}>
-            <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-              <SlidersHorizontal size={15} style={{ color: 'var(--accent)' }} />
-              <h3>Crosspoint Trim</h3>
-            </div>
-            <div style={{ fontSize: 12, color: 'var(--text-secondary)' }}>
-              <strong>{inspected.sourceName}</strong> → <strong>{inspected.destName}</strong>{' '}
-              <span className="mono">
-                (Ch {inspected.destChL + 1}/{inspected.destChR + 1})
-              </span>
-            </div>
-            <div className="fader-group">
-              <input
-                type="range"
-                className="gain-slider"
-                min={-60}
-                max={12}
-                step={0.5}
-                value={inspected.gainDb}
-                onChange={(e) =>
-                  bridge.updateRoute(inspected.id, { gainDb: Number(e.target.value) })
-                }
-              />
-              <span className="gain-readout" onClick={() => bridge.updateRoute(inspected.id, { gainDb: 0 })}>
-                {inspected.gainDb.toFixed(1)} dB
-              </span>
-            </div>
-            <div className="tactile-group" style={{ justifyContent: 'space-between' }}>
-              <div style={{ display: 'flex', gap: 5 }}>
+                      return (
+                        <td
+                          key={col.key}
+                          className={`matrix-cell ${isCross ? 'crosshair' : ''}`}
+                          onMouseEnter={() => {
+                            setHoverRow(row.key);
+                            setHoverCol(col.key);
+                          }}
+                          onMouseLeave={() => {
+                            setHoverRow(null);
+                            setHoverCol(null);
+                          }}
+                        >
+                          <button
+                            className={`jack-btn ${stateCls} ${isSelected ? 'selected-jack' : ''}`}
+                            aria-pressed={Boolean(primary)}
+                            aria-label={
+                              primary
+                                ? `${row.name} patched to ${col.endpointName} ${col.pairLabel}, ${primary.state}, ${primary.gainDb.toFixed(1)} dB`
+                                : `Patch ${row.name} to ${col.endpointName} ${col.pairLabel}`
+                            }
+                            title={
+                              primary
+                                ? `${row.name} → ${col.endpointName} (${primary.state}, ${primary.gainDb.toFixed(1)} dB)\nClick to inspect; click again while selected to unpatch`
+                                : `Patch ${row.name} → ${col.endpointName} (${col.pairLabel})`
+                            }
+                            onClick={() => handleCellClick(row, col)}
+                          >
+                            <span className="jack-core" />
+                            {matches.length > 1 && (
+                              <span className="jack-badge">{matches.length}</span>
+                            )}
+                          </button>
+                        </td>
+                      );
+                    })}
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </div>
+
+        {/* Docked Non-Blocking Crosspoint Inspector */}
+        <aside className="matrix-inspector" aria-label="Crosspoint Inspector">
+          <div style={{ display: 'flex', alignItems: 'center', gap: 7 }}>
+            <SlidersHorizontal size={14} style={{ color: 'var(--accent)' }} />
+            <span className="section-kicker" style={{ color: 'var(--text-primary)' }}>
+              Crosspoint Inspector
+            </span>
+          </div>
+
+          {!inspected ? (
+            <p style={{ fontSize: 12, color: 'var(--text-secondary)' }}>
+              Select any lit jack in the matrix to trim gain, mute, solo, swap channels, or unpatch
+              without leaving the grid.
+            </p>
+          ) : (
+            <>
+              <div style={{ fontSize: 12.5, lineHeight: 1.45 }}>
+                <div style={{ fontWeight: 700 }}>{inspected.sourceName}</div>
+                <div style={{ color: 'var(--text-secondary)' }}>
+                  → {inspected.destName}{' '}
+                  <span className="mono">
+                    (Ch {inspected.destChL + 1}
+                    {inspected.destChL === inspected.destChR ? '' : `/${inspected.destChR + 1}`})
+                  </span>
+                </div>
+                <div className="mono" style={{ fontSize: 11, color: 'var(--accent)', marginTop: 3 }}>
+                  {inspected.state.toUpperCase()} · {inspected.reason}
+                </div>
+              </div>
+
+              <div className="fader-group" style={{ minWidth: 0 }}>
+                <input
+                  type="range"
+                  className="gain-slider"
+                  aria-label="Crosspoint gain in dB"
+                  min={-60}
+                  max={12}
+                  step={0.5}
+                  value={inspected.gainDb}
+                  onChange={(e) =>
+                    bridge.updateRoute(inspected.id, { gainDb: Number(e.target.value) })
+                  }
+                />
+                <button
+                  className="gain-readout"
+                  onClick={() => bridge.updateRoute(inspected.id, { gainDb: 0 })}
+                >
+                  {inspected.gainDb.toFixed(1)} dB
+                </button>
+              </div>
+
+              {inspected.sourceKind === 'capture' && (
+                <select
+                  className="select-compact"
+                  aria-label="Capture input channel mode"
+                  value={inspected.inputMode}
+                  onChange={(e) =>
+                    bridge.updateRoute(inspected.id, {
+                      inputMode: e.target.value as InputChannelMode,
+                    })
+                  }
+                >
+                  <option value="stereo">Input Ch 1–2 Stereo</option>
+                  <option value="mono_l">Input Ch 1 Mono → L+R</option>
+                  <option value="mono_r">Input Ch 2 Mono → L+R</option>
+                </select>
+              )}
+
+              <div className="tactile-group">
                 <button
                   className={`hw-btn ${inspected.muted ? 'mute-on' : ''}`}
+                  aria-pressed={inspected.muted}
                   onClick={() => bridge.updateRoute(inspected.id, { muted: !inspected.muted })}
                 >
                   MUTE
                 </button>
                 <button
                   className={`hw-btn ${inspected.solo ? 'solo-on' : ''}`}
+                  aria-pressed={inspected.solo}
                   onClick={() => bridge.updateRoute(inspected.id, { solo: !inspected.solo })}
                 >
                   SOLO
                 </button>
                 <button
                   className={`hw-btn ${inspected.swapLR ? 'accent-on' : ''}`}
+                  aria-pressed={inspected.swapLR}
                   onClick={() => bridge.updateRoute(inspected.id, { swapLR: !inspected.swapLR })}
                 >
                   L↔R
                 </button>
                 <button
                   className={`hw-btn ${inspected.mono ? 'accent-on' : ''}`}
+                  aria-pressed={inspected.mono}
                   onClick={() => bridge.updateRoute(inspected.id, { mono: !inspected.mono })}
                 >
                   MONO
                 </button>
               </div>
+
               <button
                 className="btn-ghost"
+                style={{ justifyContent: 'center' }}
                 onClick={() => {
                   bridge.removeRoute(inspected.id);
-                  setInspectRouteId(null);
+                  onTriggerUndoToast(`Unpatched ${inspected.sourceName}`);
                 }}
               >
-                Unpatch
+                Unpatch Route
               </button>
-            </div>
-          </div>
-        </div>
-      )}
+            </>
+          )}
+        </aside>
+      </div>
     </div>
   );
 }

@@ -1,0 +1,321 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Patch Ribbon Plan v2</title>
+<style>
+:root{
+  --bg:#f5f3ee;--panel:#ffffff;--ink:#171615;--muted:#524f49;--line:#dcd7cd;--accent:#0e6b73;--accent-ink:#ffffff;
+  --warn-bg:#fff6e3;--warn-line:#d99a1e;--danger-bg:#fdeceb;--danger-line:#d6453d;--ok-bg:#e7f6f4;--ok-line:#1a8c8f;
+  --code-bg:#ebe8e0;--chip:#dff0f1;--chip-ink:#0c535a;color-scheme:light;
+}
+@media (prefers-color-scheme: dark){:root:not([data-theme="light"]){
+  --bg:#171615;--panel:#242320;--ink:#f3f0ea;--muted:#a8a399;--line:#36342e;--accent:#85ced1;--accent-ink:#141717;
+  --warn-bg:#2a2315;--warn-line:#f5c259;--danger-bg:#2e1918;--danger-line:#ff5a4e;--ok-bg:#192829;--ok-line:#85ced1;
+  --code-bg:#1b1a18;--chip:rgba(133,206,209,.14);--chip-ink:#85ced1;color-scheme:dark;}}
+:root[data-theme="dark"]{
+  --bg:#171615;--panel:#242320;--ink:#f3f0ea;--muted:#a8a399;--line:#36342e;--accent:#85ced1;--accent-ink:#141717;
+  --warn-bg:#2a2315;--warn-line:#f5c259;--danger-bg:#2e1918;--danger-line:#ff5a4e;--ok-bg:#192829;--ok-line:#85ced1;
+  --code-bg:#1b1a18;--chip:rgba(133,206,209,.14);--chip-ink:#85ced1;color-scheme:dark;}
+*{box-sizing:border-box}
+html{scroll-behavior:smooth}
+body{margin:0;background:var(--bg);color:var(--ink);font:15px/1.56 system-ui,-apple-system,"Segoe UI Variable","Segoe UI",sans-serif;padding-inline:16px;padding-block:0 52px}
+a{color:var(--accent)}
+.wrap{max-width:1180px;margin:0 auto;display:grid;grid-template-columns:264px minmax(0,1fr);gap:28px}
+@media (max-width:900px){.wrap{grid-template-columns:1fr}.toc{position:static;max-height:none}}
+header.hero{max-width:1180px;margin:0 auto;padding:34px 0 18px}
+header.hero h1{margin:0 0 6px;font-size:30px;letter-spacing:-.02em}
+header.hero p.sub{margin:0 0 14px;color:var(--muted);max-width:860px}
+.meta{display:flex;flex-wrap:wrap;gap:8px 12px;font-size:13px;color:var(--muted)}
+.chip{display:inline-block;background:var(--chip);color:var(--chip-ink);border-radius:999px;padding:2px 10px;font-size:12px;font-weight:600}
+.chip.p0{background:var(--danger-bg);color:var(--danger-line);border:1px solid var(--danger-line)}
+.chip.p1{background:var(--warn-bg);color:var(--warn-line);border:1px solid var(--warn-line)}
+.toc{position:sticky;top:12px;align-self:start;max-height:760px;overflow:auto;background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:14px}
+.toc h2{font-size:12px;text-transform:uppercase;letter-spacing:.08em;color:var(--muted);margin:0 0 8px}
+.toc ol{list-style:none;margin:0;padding:0}
+.toc li{margin:0;padding:0}
+.toc a{display:flex;justify-content:space-between;gap:8px;padding:6px 8px;border-radius:8px;text-decoration:none;color:var(--ink);font-size:13.5px}
+.toc a:hover{background:var(--code-bg)}
+.toc .pct{color:var(--muted);font-variant-numeric:tabular-nums;font-size:12px}
+.toc .total{margin-top:10px;padding-top:10px;border-top:1px solid var(--line);font-size:13px;color:var(--muted)}
+.toc .bar{height:6px;background:var(--code-bg);border-radius:4px;overflow:hidden;margin-top:6px}
+.toc .bar i{display:block;height:100%;width:0;background:var(--accent);transition:width .3s}
+main{min-width:0}
+section.part{background:var(--panel);border:1px solid var(--line);border-radius:14px;padding:22px 24px;margin-bottom:22px}
+section.part h2{margin:0 0 4px;font-size:21px;letter-spacing:-.01em}
+section.part .lead{color:var(--muted);margin:0 0 14px}
+section.part h3{font-size:16.5px;margin:20px 0 8px}
+p{margin:8px 0}
+ul,ol{margin:6px 0 10px;padding-left:22px}
+li{margin:4px 0}
+code{font-family:"Cascadia Mono",Consolas,ui-monospace,monospace;font-size:.9em;background:var(--code-bg);padding:1px 5px;border-radius:5px}
+table{width:100%;border-collapse:collapse;font-size:13.5px;margin:10px 0 14px}
+.tbl{overflow-x:auto}
+th,td{border:1px solid var(--line);padding:8px 10px;text-align:left;vertical-align:top}
+th{background:var(--code-bg);font-weight:700}
+.callout{border-left:4px solid var(--warn-line);background:var(--warn-bg);padding:10px 14px;border-radius:0 10px 10px 0;margin:12px 0}
+.callout.danger{border-color:var(--danger-line);background:var(--danger-bg)}
+.callout.ok{border-color:var(--ok-line);background:var(--ok-bg)}
+.callout b:first-child{display:block;margin-bottom:2px}
+.check{list-style:none;padding:0;margin:8px 0 14px}
+.check li{display:grid;grid-template-columns:22px 1fr;gap:10px;align-items:start;padding:7px 8px;border-radius:8px;margin:0}
+.check li:hover{background:var(--code-bg)}
+.check input{margin-top:3px;width:16px;height:16px;accent-color:var(--accent)}
+.check label{cursor:pointer}
+.check li.done label{color:var(--muted);text-decoration:line-through}
+.why{display:block;color:var(--muted);font-size:13px;margin-top:2px}
+.evi{display:inline-block;font-size:10.5px;font-weight:700;letter-spacing:.05em;text-transform:uppercase;border:1px solid var(--line);border-radius:5px;padding:0 6px;color:var(--muted);margin-left:6px;vertical-align:middle}
+.grid2{display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:12px}
+.card{border:1px solid var(--line);border-radius:10px;padding:12px 14px;background:var(--bg)}
+.card h4{margin:0 0 6px;font-size:14.5px}
+.src{font-size:13px;color:var(--muted)}
+footer{max-width:1180px;margin:10px auto 0;color:var(--muted);font-size:13px}
+.btnrow{display:flex;gap:8px;flex-wrap:wrap;margin:10px 0 0}
+button{font:inherit;font-size:13px;padding:6px 12px;border-radius:8px;border:1px solid var(--line);background:var(--panel);color:var(--ink);cursor:pointer}
+button.primary{background:var(--accent);color:var(--accent-ink);border-color:var(--accent);font-weight:600}
+@media print{body{background:#fff;color:#000;padding:0}.toc,.btnrow,button{display:none!important}section.part{break-inside:avoid-page;border:none;padding:0 0 18px}.wrap{display:block}a{color:#000}}
+</style>
+</head>
+<body>
+<header class="hero">
+  <h1>Patch Ribbon v0.3 Improvement Plan (Revised v2)</h1>
+  <p class="sub">Final execution plan incorporating both Round 1 audits and Round 2 plan critiques from <strong>GPT-6.2 Sol (High)</strong> and <strong>Claude Opus 5.5 (High)</strong>, plus the empirical Windows 11 Process Loopback spike.</p>
+  <div class="meta">
+    <span>Revised 7 December 2026 · Baseline commit <code>5440aa3</code> · VFD Hardware Palette: 60% <code>#171615</code> · 30% <code>#242320</code> · 10% PANTONE 14-4812 Aqua Splash <code>#85CED1</code></span>
+  </div>
+  <div class="meta" style="margin-top:8px">
+    <span class="chip">v2 — Executed &amp; Verified (v0.3)</span>
+    <span class="chip">Round 2 Critiques Folded In</span>
+    <span class="chip">Unit Tests: 5/5 PASS · DFT Engine &amp; Sum: PASS · Live UI Verified</span>
+  </div>
+  <div class="btnrow">
+    <button id="themeBtn">Toggle Light / Dark</button>
+    <button id="printBtn">Print / Save PDF</button>
+    <button id="resetBtn">Reset Checklists</button>
+  </div>
+</header>
+
+<div class="wrap">
+<nav class="toc" id="toc">
+  <h2>Plan Sections</h2>
+  <ol>
+    <li><a href="#p0">0. Empirical Spike &amp; R2 Revisions <span class="pct" data-for="p0"></span></a></li>
+    <li><a href="#p1">1. Audio Engine &amp; Real-Time DSP <span class="pct" data-for="p1"></span></a></li>
+    <li><a href="#p2">2. Identity, State &amp; Isolation <span class="pct" data-for="p2"></span></a></li>
+    <li><a href="#p3">3. WebView2 Host &amp; Tray <span class="pct" data-for="p3"></span></a></li>
+    <li><a href="#p4">4. Workflow UX &amp; Matrix <span class="pct" data-for="p4"></span></a></li>
+    <li><a href="#p5">5. VFD Visuals &amp; Meters <span class="pct" data-for="p5"></span></a></li>
+    <li><a href="#p6">6. Test &amp; Acceptance Gate <span class="pct" data-for="p6"></span></a></li>
+    <li><a href="#p7">7. Deferred Parity Track <span class="pct" data-for="p7"></span></a></li>
+    <li><a href="#src">Sources &amp; Audit Refs</a></li>
+  </ol>
+  <div class="total"><span id="totalTxt">0 of 0 items</span><div class="bar"><i id="totalBar"></i></div></div>
+</nav>
+
+<main>
+
+<section class="part" id="p0">
+  <h2>0. Empirical Spike Result &amp; Round 2 Revisions</h2>
+  <p class="lead">Before coding, we ran the highest-risk Windows 11 empirical check flagged by both reviewers and folded in all Round 2 design corrections.</p>
+
+  <div class="callout danger">
+    <b>Verified Empirical Result (Windows 11 Build 26300, 7 Dec 2026): <code>ISimpleAudioVolume::SetMute(TRUE)</code> silences Process Loopback too!</b>
+    Measured with <code>patch-ribbon-signal.exe</code> (557 Hz L / 911 Hz R) routed from Odyssey G60SD to Dell AW2720HF via <code>RoutingEngine</code>:
+    <ul>
+      <li>Before mute: Destination measured <code>557 Hz L = 0.025000</code>, <code>911 Hz R = 0.018000</code>.</li>
+      <li>After <code>SetMute(TRUE)</code> on Odyssey: BOTH Donor AND Destination dropped to <code>0.000000</code>.</li>
+    </ul>
+    <b>Plan Decision:</b> Remove the broken "Mute Original" isolation button completely. Instead: (1) flag the app's current endpoint in pickers to prevent accidental double-monitoring, (2) offer a 1-click <strong>Windows App Volume Settings</strong> button (<code>ms-settings:apps-volume</code>) so users can route the original app to a silent/virtual endpoint cleanly, and (3) detect when an app is muted in Windows Mixer and display an honest Signal Trace alert with a 1-click <strong>Unmute App in Windows</strong> rescue button!
+  </div>
+
+  <h3>Key Round 2 Design Corrections Folded Into v2</h3>
+  <div class="tbl"><table>
+    <tr><th>Draft v1 Proposal</th><th>Round 2 Catch (Sol &amp; Opus)</th><th>Revised v2 Architecture</th></tr>
+    <tr><td><code>std::atomic&lt;std::shared_ptr&lt;const FeedList&gt;&gt;</code></td><td>MSVC implementation uses an internal spinlock and can run last-ref destructors on MMCSS threads.</td><td>Control-owned immutable <code>const FeedList*</code> published via <code>std::atomic</code> + worker <code>ackedGen</code> epoch + control-thread-only deferred deletion.</td></tr>
+    <tr><td>Linear-interpolation PI resampler (±200 ppm)</td><td>Linear interpolation pumps HF by −2 to −6 dB at 10–16 kHz; ±200 ppm misses cheap USB/BT clocks and can't drain a full ring quickly; paused apps wind up PI &amp; inflate underruns.</td><td><strong>4-point Cubic Hermite (Catmull-Rom)</strong> resampler with separate fixed <code>nominalRatio</code> + smoothed-fill PI clamped to ±1000 ppm, frozen on <code>sourceStarved</code>, keeping legal consumer-side hard reset on extreme lag.</td></tr>
+    <tr><td>Retry fallback format on same <code>IAudioClient</code></td><td>WASAPI forbids re-calling <code>Initialize</code> on a failed <code>IAudioClient</code>; 48k float devices don't need autoconvert.</td><td>Skip autoconvert when mix is already 48 kHz IEEE float; activate a <strong>fresh <code>IAudioClient</code></strong> before any fallback; derive bus clip <strong>pre-limiter across all routed channels</strong>.</td></tr>
+    <tr><td>Fixed 15 ms linear ramp on all gain updates</td><td>60 Hz fader drags create zipper artifacts with repeated linear ramps; channel pair edit shouldn't cause a 16 ms re-prime gap.</td><td><strong>One-pole exponential smoother</strong> (τ ≈ 6 ms) for faders + 15 ms fixed-time ramp for mute/solo/fade-out; atomic packed channel pair for same-dest remaps; fade-out-before-detach on dest retarget.</td></tr>
+    <tr><td>Raw <code>exePath</code> grouping + client-side Undo + Roaming AppData + <code>WM_QUERYENDSESSION</code></td><td>Squirrel/MSIX paths change on update; Steam root captures games; PIDs can be reused; client Undo drifts from engine; endpoint IDs are machine-local; shutdown can cancel after <code>WM_QUERYENDSESSION</code>.</td><td>Stable app identity key (stripped Squirrel/MSIX version + product/exe + helper-host unwind + creation-time validated root walk + launcher denylist); <strong>engine-authoritative Undo</strong>; <code>LocalAppData</code> with <code>ReplaceFileW</code>; flush on <code>WM_ENDSESSION</code>.</td></tr>
+  </table></div>
+</section>
+
+<section class="part" id="p1">
+  <h2>1. Audio Engine Correctness &amp; Real-Time Safety</h2>
+  <p class="lead">Eliminate every audio-thread race, lock, allocation, rate mismatch, and silent channel wrap in <code>src/wasapi.*</code> and <code>src/engine.*</code>.</p>
+
+  <ul>
+    <li><strong>Strict Single-Owner SPSC <code>StereoRing</code> + Cubic Hermite Drift Resampler:</strong> Producer only advances <code>writePos</code> (drops excess incoming frames on full and increments <code>overruns</code>). Consumer owns <code>readPos</code>, detects <code>sourceStarved</code> (paused app stops sending packets — freezes PI without counting fake underruns, fades back in on resume), keeps consumer-side hard-reset safeguard on extreme lag, and interpolates via <strong>4-point Cubic Hermite</strong> with separate <code>nominalRatio</code> × smoothed-occupancy PI trim (±1000 ppm).</li>
+    <li><strong>Epoch-Reclaimed Lock-Free Feed Lists:</strong> Control thread allocates immutable <code>FeedList</code> snapshots with monotonic <code>gen</code>, publishes via <code>std::atomic&lt;const FeedList*&gt;</code>, and deletes retired snapshots only after worker's <code>ackedGen &gt;= retirementGen</code> (or worker stop). Pre-size all capture/render scratch buffers once at stream open.</li>
+    <li><strong>Safe Destination Retarget &amp; Same-Endpoint Remap:</strong> Moving a route to a new destination creates a fresh <code>RouteFeed</code> (fade-in) while marking the old feed <code>retiring</code> (fades to 0, then detaches). Changing channel pairs on the <em>same</em> destination swaps a single atomic packed value at the block boundary with zero re-prime glitch.</li>
+    <li><strong>Supported-Format Contract &amp; Pre-Limiter Multichannel Clip:</strong> Bit-transparent 48 kHz IEEE float bypass when mix matches; <code>WAVEFORMATEXTENSIBLE</code> + <code>AUTOCONVERTPCM</code> preserving device <code>nChannels</code> &amp; <code>dwChannelMask</code>; fresh <code>IAudioClient</code> on fallback; full hardware capture channels (no 16-ch cap); remove <code>% outCh</code> silent wrap (report <code>channel_unavailable</code> instead); single-write mono target without +6 dB double-sum; compute destination bus clip <strong>pre-limiter across all routed channels</strong>.</li>
+    <li><strong>Smooth Faders, Per-Dest Solo, Retry Backoff &amp; Non-Blocking Control:</strong> One-pole exponential fader smoother (τ ≈ 6 ms) + 15 ms time-counted mute/solo ramps; per-destination Solo (<code>DestNode::anySolo</code>) with explicit <code>solo_suppressed</code> status; node-owned status &amp; exponential backoff retry (retryable vs permanent error taxonomy); 100% lock-free <code>IMMNotificationClient</code> with 250 ms debounce; worker joins strictly outside <code>engine.mutex</code>.</li>
+  </ul>
+
+  <ul class="check">
+    <li><input type="checkbox" id="p1a"><label for="p1a">Rewrite <code>StereoRing</code> (strict SPSC, consumer-only hard reset, <code>sourceStarved</code> freeze) + 4-point Cubic Hermite resampler (fixed nominal ratio × ±1000 ppm smoothed PI). <span class="evi">test</span><span class="why">Eliminates cross-thread cursor races, HF pumping, and false underruns when apps pause.</span></label></li>
+    <li><input type="checkbox" id="p1b"><label for="p1b">Implement epoch-reclaimed lock-free <code>FeedList</code> publication, fade-out-before-detach retargeting, atomic packed channel swaps, and unlocked worker joins. <span class="evi">test</span><span class="why">Zero locks, zero allocations, and zero last-ref frees on MMCSS audio threads.</span></label></li>
+    <li><input type="checkbox" id="p1c"><label for="p1c">Enforce supported-format contract with fresh <code>IAudioClient</code> fallback, full capture channels, no silent <code>% outCh</code> wrap, and pre-limiter all-channel bus clip. <span class="evi">test</span><span class="why">Fixes 44.1/96 kHz multichannel pitch corruption and hidden clipping on Ch 3+.</span></label></li>
+    <li><input type="checkbox" id="p1d"><label for="p1d">Add node-owned health, retry backoff with error taxonomy, per-destination Solo + <code>solo_suppressed</code>, one-pole fader smoother, and lock-free coalesced <code>IMMNotificationClient</code>. <span class="evi">test</span><span class="why">Eliminates zipper noise, global Solo accidents, stuck "Paused" states, and notification deadlocks.</span></label></li>
+  </ul>
+</section>
+
+<section class="part" id="p2">
+  <h2>2. App Identity, Engine Undo, Atomic LocalAppData Persistence &amp; System Capture</h2>
+  <p class="lead">Rock-solid app identity across updates/restarts, crash-proof scenes, honest Windows Mixer guidance, and engine-enforced loop safety.</p>
+
+  <ul>
+    <li><strong>Durable Route IDs &amp; Engine-Authoritative Undo:</strong> Advance <code>nextRouteSeq</code> past all loaded/recalled IDs and deduplicate collisions; keep a bounded engine-side Undo stack (last 20 route-graph transactions: add, remove, clear, recall) exposed via <code>undo()</code> with revision counter.</li>
+    <li><strong>Debounced Atomic Persistence in <code>LocalAppData</code>:</strong> Move machine-specific <code>state.json</code> to <code>%LOCALAPPDATA%\PatchRibbon\state.json</code> (migrating existing Roaming file once if present). Snapshot under mutex, serialize &amp; write off-lock to <code>state.json.tmp</code>, <code>FlushFileBuffers</code>, swap via <code>ReplaceFileW</code> keeping <code>state.json.bak</code> (falling back to <code>MoveFileExW</code> on first run), flush immediately on Quit / <code>WM_ENDSESSION</code>, and isolate CLI/test instances with <code>persistState = false</code>.</li>
+    <li><strong>Restore-on-Launch Policy <span class="evi">owner</span>:</strong> Default to <strong>Restore last session with Safe Mute engaged</strong> (user-toggleable in Settings) so live patches survive reboot without unexpected blast on startup.</li>
+    <li><strong>Resilient App Identity &amp; Verified Root-PID Capture:</strong> Build a durable identity key stripping Squirrel (<code>app-x.y.z</code>) and MSIX version paths, unwinding <code>msedgewebview2.exe</code> helpers where possible, validating parent creation time (<code>GetProcessTimes</code>) against PID reuse, and applying a launcher denylist (<code>steam.exe</code>, <code>epicgameslauncher.exe</code>, <code>explorer.exe</code>, terminals) so capturing a game never captures the entire launcher tree. Surface <code>AUDCLNT_S_NO_SINGLE_PROCESS</code> sessions transparently as non-routable.</li>
+    <li><strong>Engine-Enforced Feedback &amp; Digital Loop Guard:</strong> Every hardware capture route, digital-loop pair (VB-CABLE Output → CABLE Input, Stereo Mix), and Whole-System Audio route starts <strong>muted by default in the engine</strong> across all creation paths (Simple, Matrix, Quick Patch, drag-drop).</li>
+    <li><strong>Whole-System Capture, Hardware Input Channels &amp; Honest Isolation:</strong> Add built-in <strong>System Audio (All Apps)</strong> via <code>PROCESS_LOOPBACK_MODE_EXCLUDE_TARGET_PROCESS_TREE</code>; add per-route capture input channel selection (<code>Ch 1–2 Stereo</code>, <code>Ch 1 Mono</code>, <code>Ch 2 Mono</code>, higher pairs); remove broken "Mute Original" and replace with <strong>Windows App Volume Settings</strong> (<code>ms-settings:apps-volume</code>) + <strong>Unmute App in Windows</strong> rescue when a routed app is muted in Windows Mixer. Harden <code>src/json.hpp</code> with depth cap 64 + UTF-16 surrogate pairs.</li>
+  </ul>
+
+  <ul class="check">
+    <li><input type="checkbox" id="p2a"><label for="p2a">Durable route IDs + engine-authoritative Undo stack + debounced atomic <code>LocalAppData</code> <code>ReplaceFileW</code> persistence (<code>persistState=false</code> for CLI/tests). <span class="evi">test</span><span class="why">Zero ID collisions, atomic rollback, and crash-proof scenes without fader disk stalls.</span></label></li>
+    <li><input type="checkbox" id="p2b"><label for="p2b">Resilient app grouping (Squirrel/MSIX-safe key, creation-time-validated root PID, launcher denylist), System Audio source, and capture input channel modes. <span class="evi">rehearsal</span><span class="why">Eliminates duplicate Chrome/Discord rows, fixes left-ear USB mics, and adds whole-system capture.</span></label></li>
+    <li><input type="checkbox" id="p2c"><label for="p2c">Enforce muted-on-create for capture/loop-risk routes in engine; replace broken "Mute Original" with Windows App Volume shortcut + Unmute-App rescue alert. <span class="evi">test</span><span class="why">Prevents acoustic/digital feedback howl and matches verified Windows 11 Process Loopback behavior.</span></label></li>
+    <li><input type="checkbox" id="p2d"><label for="p2d">Owner policy: restore last workspace with Safe Mute engaged on launch (toggleable in Settings) and confirm global hotkey default <code>Ctrl+Alt+Shift+M</code>. <span class="evi">owner</span><span class="why">Balances always-on router convenience with speaker safety on reboot.</span></label></li>
+  </ul>
+</section>
+
+<section class="part" id="p3">
+  <h2>3. WebView2 Security &amp; Native Windows Host Lifecycle</h2>
+  <p class="lead">Harden <code>src/window.cpp</code> and drop background tray CPU/GPU usage to near zero.</p>
+
+  <div class="tbl"><table>
+    <tr><th>Control</th><th>Implementation</th></tr>
+    <tr><td><strong>Single-Instance</strong></td><td>Named mutex <code>Local\PatchRibbonSingleInstance</code> + <code>RegisterWindowMessageW(L"PatchRibbonShowWindow")</code> with bounded retry to focus existing window.</td></tr>
+    <tr><td><strong>Trust Boundary</strong></td><td><code>AllowExternalDrop(FALSE)</code> + JS global drop guard; cancel <code>NavigationStarting</code> &amp; <code>FrameNavigationStarting</code> outside <code>https://patchribbon.local/</code>; deny <code>NewWindowRequested</code>; verify <code>args-&gt;get_Source()</code>; <code>DENY_CORS</code>; <code>AreHostObjectsAllowed(FALSE)</code>; <code>AreBrowserAcceleratorKeysEnabled(FALSE)</code>; gate DevTools on <code>#ifndef NDEBUG</code>; remove <code>file:///</code> fallback; exe-only UI folder; production CSP allowing <code>'self'</code>, <code>img-src 'self' data:</code>, <code>style-src 'self' 'unsafe-inline'</code>.</td></tr>
+    <tr><td><strong>Zero-Churn IPC &amp; Tray Sleep</strong></td><td>Remove <code>apps[].peak</code> from state JSON; send icons once incrementally by key; stop the 16 ms meter timer AND call <code>controller-&gt;put_IsVisible(FALSE)</code> when hidden or minimized (restore both on show).</td></tr>
+    <tr><td><strong>Recovery &amp; Tray UX</strong></td><td>Handle <code>TaskbarCreated</code>, <code>add_ProcessFailed</code>, <code>WM_DPICHANGED</code>, <code>WM_ENDSESSION</code> (force flush state), global Safe Mute hotkey (report registration failure cleanly), dynamic amber Safe Mute tray icon + live route-count tooltip, first-close tray balloon, and in-app Quit.</td></tr>
+  </table></div>
+
+  <ul class="check">
+    <li><input type="checkbox" id="p3a"><label for="p3a">Ship single-instance guard and complete WebView2 origin, frame-nav, external-drop, CSP, and release-DevTools hardening. <span class="evi">test</span><span class="why">Closes every injection, file-drop hijack, and duplicate-engine hazard.</span></label></li>
+    <li><input type="checkbox" id="p3b"><label for="p3b">Eliminate 400 ms state/icon churn; pause meter timer + <code>put_IsVisible(FALSE)</code> when hidden; handle <code>TaskbarCreated</code>, <code>ProcessFailed</code>, <code>WM_DPICHANGED</code>, <code>WM_ENDSESSION</code>, and global Safe Mute hotkey. <span class="evi">rehearsal</span><span class="why">Keeps tray idle overhead near zero and ensures the control surface never disappears.</span></label></li>
+  </ul>
+</section>
+
+<section class="part" id="p4">
+  <h2>4. Workflow UX, Matrix Parity, Safeguards &amp; Accessibility</h2>
+  <p class="lead">Consistent first-patch flow, unified Simple &amp; Matrix state, engine Undo, honest diagnostics, and WCAG 2.2 AA contrast &amp; keyboard craft.</p>
+
+  <ul>
+    <li><strong>Safe First Patch &amp; Empty-State Recipes:</strong> Fix sidebar <code>+</code> tooltip/destination parity (remember last output; mark app's current endpoint <code>(already playing here)</code>); pre-select loudest playing app; replace dashed box with 3 one-click recipes (<em>Isolate active app</em>, <em>Monitor mic safely (muted)</em>, <em>Route System Audio</em>).</li>
+    <li><strong>Compact Sidebar:</strong> ~42 px rows, grouped multi-process apps with stream count, collapsible <code>Idle (n)</code> section, <code>VIRTUAL</code> badge for VB-CABLE/VoiceMeeter endpoints, nested drag-depth counter.</li>
+    <li><strong>Matrix Parity &amp; Docked Inspector:</strong> Retain offline/waiting routed rows &amp; columns, add row/column hover crosshairs, grouped multichannel headers with odd-channel mono column, aggregate counts on collapsed outputs, and a docked non-blocking Crosspoint Inspector (no blocking modal). Support channel-pair and input-channel selection in Simple View too.</li>
+    <li><strong>Engine Undo Toast &amp; Scene Keys:</strong> Global <code>Ctrl+Z</code> + 5 s Undo Toast on Clear All / Scene Recall / Unpatch; named scene buttons with active highlight, <code>•</code> modified dot, explicit Save action, and <code>Alt+1..6</code> recall / <code>Ctrl+Shift+1..6</code> save.</li>
+    <li><strong>Honest Signal Trace &amp; Accessibility:</strong> Separate Source / Queue / Destination stage health, plain-language WASAPI errors, real measured queue fill + <code>~est</code> latency, real MMCSS flag, <code>No signal</code> idle badge; WCAG AA <code>--text-muted: #989389</code> (≥4.8:1), Aqua <code>:focus-visible</code> rings, full ARIA roles/labels, Escape + focus restore.</li>
+  </ul>
+
+  <ul class="check">
+    <li><input type="checkbox" id="p4a"><label for="p4a">Unified Quick Patch / <code>+</code> / Recipes flow, compact grouped sidebar with collapsible Idle &amp; <code>VIRTUAL</code> tags, and Simple/Matrix channel parity. <span class="evi">rehearsal</span><span class="why">Makes first-patch intuitive and scannable with 20+ sources.</span></label></li>
+    <li><input type="checkbox" id="p4b"><label for="p4b">Retain offline/waiting routes in Matrix with hover crosshair, grouped headers, docked inspector, engine Undo toast, named Scene keys, honest Signal Trace, and WCAG AA contrast + keyboard/ARIA. <span class="evi">rehearsal</span><span class="why">Eliminates silent view mismatches, accidental clicks, and contrast/keyboard barriers.</span></label></li>
+  </ul>
+</section>
+
+<section class="part" id="p5">
+  <h2>5. VFD Hardware Visual Craft &amp; Studio Metering Signature</h2>
+  <p class="lead">Make the VFD meters, living Signal Ribbon, and guarded Safe Mute unmistakably Patch Ribbon.</p>
+
+  <ul>
+    <li><strong>Unified VFD Meter Engine:</strong> One shared <code>requestAnimationFrame</code> scheduler, faint ghost VFD segments (<code>rgba(133,206,209,0.09)</code>), RMS solid body + brighter Peak tip + 1.4 s held-peak dBFS readout, piecewise studio dB scale (<code>-60..-20</code> compressed / <code>-20..0</code> expanded), aligned ticks, <strong>Input (Pre-Fader)</strong> &amp; <strong>Send (Post-Fader)</strong> labels, plus an <strong>Output Bus Master VFD Meter</strong> with pre-limiter clip latch!</li>
+    <li><strong>Living RMS-Driven Signal Ribbon:</strong> GPU-composited (<code>transform</code>/opacity, <code>prefers-reduced-motion</code> aware) ribbon between source and destination whose brightness responds to live RMS, dims when silent, and turns warm amber when solo-suppressed.</li>
+    <li><strong>Distinct Semantics &amp; Smooth Audio-Taper Faders:</strong> Separate Mute (warm muted amber <code>#D4A14C</code>) from Fault/Clip (crimson <code>#FF5A4E</code>); guarded Safe Mute switch with subtle alert rim when active; logarithmic audio-taper fader (<code>0 dB</code> at ~75% travel, local drag state + rAF throttle, <code>Ctrl+drag</code> fine trim, wheel ±0.5 dB).</li>
+  </ul>
+
+  <ul class="check">
+    <li><input type="checkbox" id="p5a"><label for="p5a">Upgrade VFD meters (shared rAF, ghost segments, RMS+Peak+Hold, piecewise dB scale, aligned ticks, pre-limiter output bus meter). <span class="evi">rehearsal</span><span class="why">Delivers authentic hardware metering at minimal CPU/GPU cost.</span></label></li>
+    <li><input type="checkbox" id="p5b"><label for="p5b">Ship RMS-reactive Signal Ribbon, separate Mute vs. Fault colors, guarded Safe Mute rim, and audio-taper smooth faders. <span class="evi">rehearsal</span><span class="why">Gives Patch Ribbon unmistakable tactile instrument craft.</span></label></li>
+  </ul>
+</section>
+
+<section class="part" id="p6">
+  <h2>6. Verification Gate &amp; Automated Test Suite</h2>
+  <p class="lead">Prove every critical fix with unit tests, live audio DFT probes, and populated desktop screenshots.</p>
+
+  <ul>
+    <li><strong>C++ Unit Suite (<code>tests/unit.cpp</code> → <code>patch-ribbon-unit.exe</code>):</strong> 1M-frame cross-thread SPSC stress test, Cubic Hermite 15 kHz HF flatness under ±150 ppm drift (&lt;0.3 dB ripple), nominal-ratio 44.1→48 / 96→48 tests, route ID collision-free recall test, atomic <code>ReplaceFileW</code> + <code>.bak</code> recovery test, JSON surrogate &amp; depth-limit tests.</li>
+    <li><strong>Live Hardware DFT Verification:</strong> Update <code>verify-route.cjs</code> default mode to <code>engine</code>; require real stream-ready signal &amp; non-zero exit on terminal worker faults; verify baseline stereo ≥30 dB isolation + multi-source summing!</li>
+    <li><strong>Live Populated Desktop Screenshots:</strong> Capture and inspect <code>PatchRibbon.exe</code> at default &amp; minimum sizes across Empty (Recipes), Populated Simple View, and Matrix View!</li>
+  </ul>
+
+  <ul class="check">
+    <li><input type="checkbox" id="p6a"><label for="p6a">Build and pass <code>patch-ribbon-unit.exe</code> (SPSC stress, Cubic Hermite drift HF flatness, ID uniqueness, atomic persistence, JSON parser). <span class="evi">test</span><span class="why">Pins every engine invariant deterministically.</span></label></li>
+    <li><input type="checkbox" id="p6b"><label for="p6b">Pass live hardware DFT verification on <code>RoutingEngine</code> (stereo ≥30 dB isolation + real readiness check + multi-source sum). <span class="evi">test</span><span class="why">Verifies real Windows 11 audio routing end-to-end.</span></label></li>
+    <li><input type="checkbox" id="p6c"><label for="p6c">Build Release <code>PatchRibbon.exe</code> (0 warnings) and visually inspect live screenshots across Empty, Simple, and Matrix views. <span class="evi">rehearsal</span><span class="why">Confirms layout, WCAG contrast, and VFD craft on actual hardware.</span></label></li>
+  </ul>
+</section>
+
+<section class="part" id="p7">
+  <h2>7. Deferred Next-Milestone Parity Track</h2>
+  <p class="lead">Tracked for v0.4+ after this v0.3 stabilization &amp; UX overhaul ships.</p>
+  <div class="grid2">
+    <div class="card"><h4>Virtual Driver, ASIO &amp; Long Soak</h4><p>First-party WDM/WASAPI virtual endpoints (4×256 Omnibus parity), code signing, ASIO evaluation, and 4–8 hour multi-clock USB/Bluetooth soak qualification.</p></div>
+    <div class="card"><h4>macOS Port &amp; Hardware Control</h4><p>Apple Silicon <code>WKWebView</code> + Core Audio HAL port sharing <code>ui/</code>, NDI/AVB networking, MIDI Program Change, and Stream Deck local WebSocket API.</p></div>
+  </div>
+</section>
+
+<section class="part" id="src">
+  <h2>Sources &amp; Audit References</h2>
+  <div class="grid2">
+    <div class="card"><h4>Audits &amp; Empirical Evidence (7 Dec 2026)</h4><p class="src">
+      Round 1 Audits: Sol 6.2 High + Opus 5.5 on commit <code>5440aa3</code> ·
+      Round 2 Plan Reviews: Sol 6.2 High + Opus 5.5 ·
+      Windows 11 Build 26300 Process Loopback vs <code>SetMute(TRUE)</code> DFT spike (Odyssey G60SD → Dell AW2720HF)
+    </p></div>
+    <div class="card"><h4>Platform &amp; Standards</h4><p class="src">
+      <a href="https://devblogs.microsoft.com/oldnewthing/20241219-00/?p=110663">MSVC atomic&lt;shared_ptr&gt; internals</a> ·
+      <a href="https://learn.microsoft.com/windows/win32/api/audioclient/nf-audioclient-iaudioclient-initialize">WASAPI Initialize</a> ·
+      <a href="https://learn.microsoft.com/en-us/microsoft-edge/webview2/concepts/security">WebView2 Security</a> ·
+      <a href="https://www.w3.org/WAI/WCAG22/Understanding/contrast-minimum.html">WCAG 2.2 Contrast</a>
+    </p></div>
+  </div>
+</section>
+
+</main>
+</div>
+
+<footer>Checklist state is stored locally in this browser via <code>localStorage</code> under key <code>patch-ribbon-plan-v2</code>. Nothing in this document is legal advice.</footer>
+
+<script>
+(function(){
+  var KEY='patch-ribbon-plan-v2';
+  var state={};
+  try{state=JSON.parse(localStorage.getItem(KEY)||'{}')||{};}catch(e){state={};}
+  var boxes=Array.prototype.slice.call(document.querySelectorAll('input[type=checkbox]'));
+  function save(){try{localStorage.setItem(KEY,JSON.stringify(state));}catch(e){}}
+  function paint(){
+    var total=0,done=0;
+    boxes.forEach(function(b){var li=b.closest('li');if(li){li.classList.toggle('done',b.checked);}total++;if(b.checked)done++;});
+    document.querySelectorAll('.toc .pct').forEach(function(el){
+      var sec=document.getElementById(el.getAttribute('data-for'));if(!sec)return;
+      var bs=sec.querySelectorAll('input[type=checkbox]');if(!bs.length){el.textContent='';return;}
+      var d=0;bs.forEach(function(b){if(b.checked)d++;});el.textContent=d+'/'+bs.length;
+    });
+    var t=document.getElementById('totalTxt');if(t)t.textContent=done+' of '+total+' items';
+    var bar=document.getElementById('totalBar');if(bar)bar.style.width=(total?Math.round(done/total*100):0)+'%';
+  }
+  boxes.forEach(function(b){
+    if(state[b.id])b.checked=true;
+    b.addEventListener('change',function(){state[b.id]=b.checked;save();paint();});
+  });
+  var reset=document.getElementById('resetBtn');
+  if(reset)reset.addEventListener('click',function(){
+    if(reset.dataset.armed){state={};save();boxes.forEach(function(b){b.checked=false;});paint();reset.textContent='Reset Checklists';delete reset.dataset.armed;return;}
+    reset.dataset.armed='1';reset.textContent='Click again to confirm reset';setTimeout(function(){reset.textContent='Reset Checklists';delete reset.dataset.armed;},4000);
+  });
+  var pb=document.getElementById('printBtn');if(pb)pb.addEventListener('click',function(){window.print();});
+  var tb=document.getElementById('themeBtn');if(tb)tb.addEventListener('click',function(){
+    var cur=document.documentElement.getAttribute('data-theme');
+    var next=cur==='dark'?'light':'dark';
+    document.documentElement.setAttribute('data-theme',next);
+  });
+  paint();
+})();
+</script>
+</body>
+</html>

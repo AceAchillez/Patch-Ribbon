@@ -14,8 +14,8 @@
 
 namespace patch_ribbon {
 using Microsoft::WRL::ComPtr;
-constexpr unsigned sampleRate = 44100;           // Legacy console/signal test default
-constexpr unsigned engineSampleRate = 48000;     // Native studio rate for multi-route engine
+constexpr unsigned sampleRate = 44100;             // Legacy console/signal test default
+constexpr unsigned engineSampleRate = 48000;       // Native studio rate for multi-route engine
 constexpr REFERENCE_TIME renderDuration = 300'000; // 30 ms, in 100 ns units
 constexpr REFERENCE_TIME lowLatencyRenderDuration = 100'000; // 10 ms, in 100 ns units
 
@@ -31,7 +31,11 @@ struct AudioError {
 
 void check(HRESULT result, const wchar_t* action);
 std::wstring describe(const AudioError& error);
+std::wstring friendlyAudioError(HRESULT code, const wchar_t* action);
 bool endpointLost(HRESULT result);
+bool isRetryableAudioError(HRESULT result);
+bool isFloatFormat(const WAVEFORMATEX& format);
+bool isVirtualEndpointName(std::wstring_view name);
 
 class Apartment {
 public:
@@ -49,6 +53,7 @@ public:
     ~MmcssGuard();
     MmcssGuard(const MmcssGuard&) = delete;
     MmcssGuard& operator=(const MmcssGuard&) = delete;
+    bool active() const { return taskHandle != nullptr; }
 private:
     HANDLE taskHandle = nullptr;
 };
@@ -70,18 +75,21 @@ struct Endpoint {
     DWORD state = 0;
     bool isCapture = false;
     bool isDefault = false;
+    bool isVirtual = false;
     unsigned channels = 2;
     unsigned sampleRate = 48000;
 };
 
 struct Session {
     DWORD pid = 0;
+    DWORD rootPid = 0;
     std::wstring app;
     std::wstring endpoint;
     bool active = false;
     std::wstring endpointId;
     std::wstring displayName;
     std::wstring exePath;
+    std::wstring identityKey;
     bool muted = false;
     float volume = 1.0f;
     float peak = 0.0f;
@@ -94,12 +102,14 @@ std::vector<Session> listSessions(IMMDeviceEnumerator* enumerator);
 bool setSessionMute(IMMDeviceEnumerator* enumerator, DWORD pid, const std::wstring& endpointId, bool mute);
 std::wstring processName(HANDLE process);
 std::wstring processFullPath(HANDLE process);
+std::wstring normalizeAppIdentity(const std::wstring& exePath, const std::wstring& exeName);
 std::wstring friendlyAppName(const std::wstring& exePath, const std::wstring& fallbackExe, const std::wstring& sessionDisplayName);
 ComPtr<IMMDevice> openEndpoint(IMMDeviceEnumerator* enumerator, const std::wstring& endpointId);
 bool isEndpointActive(IMMDeviceEnumerator* enumerator, const std::wstring& endpointId);
 WaveFormat getMixFormat(IAudioClient* client);
 ComPtr<IAudioClient> endpointClient(IMMDevice* device);
 ComPtr<IAudioClient> activateProcessCapture(DWORD pid, HANDLE stopEvent);
+ComPtr<IAudioClient> activateSystemLoopbackCapture(HANDLE stopEvent);
 WAVEFORMATEX captureFormat();
 WAVEFORMATEX floatStereoFormat(unsigned rate = engineSampleRate);
 bool isStereo(const WAVEFORMATEX& format, bool requireFloat = false);
@@ -132,6 +142,7 @@ public:
     DWORD mixRate = 0;
     unsigned renderRate = sampleRate;
     unsigned renderChannels = 2;
+    REFERENCE_TIME streamLatency = 0;
 };
 
 class CaptureDevice {

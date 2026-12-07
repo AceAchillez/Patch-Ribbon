@@ -105,7 +105,7 @@ struct Json {
 
     static Json parse(std::string_view input) {
         std::size_t pos = 0;
-        Json v = parseValue(input, pos);
+        Json v = parseValue(input, pos, 0);
         skipWs(input, pos);
         return v;
     }
@@ -198,22 +198,41 @@ private:
                 case 'r': out.push_back('\r'); break;
                 case 't': out.push_back('\t'); break;
                 case 'u': {
-                    if (p + 4 > s.size()) throw std::runtime_error("Bad unicode escape");
-                    unsigned cp = 0;
-                    for (int i = 0; i < 4; ++i) {
-                        char h = s[p++];
-                        cp <<= 4;
-                        if (h >= '0' && h <= '9') cp |= static_cast<unsigned>(h - '0');
-                        else if (h >= 'a' && h <= 'f') cp |= static_cast<unsigned>(h - 'a' + 10);
-                        else if (h >= 'A' && h <= 'F') cp |= static_cast<unsigned>(h - 'A' + 10);
-                        else throw std::runtime_error("Bad hex digit");
+                    auto readHex4 = [&]() -> unsigned {
+                        if (p + 4 > s.size()) throw std::runtime_error("Bad unicode escape");
+                        unsigned v = 0;
+                        for (int i = 0; i < 4; ++i) {
+                            char h = s[p++];
+                            v <<= 4;
+                            if (h >= '0' && h <= '9') v |= static_cast<unsigned>(h - '0');
+                            else if (h >= 'a' && h <= 'f') v |= static_cast<unsigned>(h - 'a' + 10);
+                            else if (h >= 'A' && h <= 'F') v |= static_cast<unsigned>(h - 'A' + 10);
+                            else throw std::runtime_error("Bad hex digit");
+                        }
+                        return v;
+                    };
+                    unsigned cp = readHex4();
+                    // Join UTF-16 surrogate pairs
+                    if (cp >= 0xD800 && cp <= 0xDBFF) {
+                        if (p + 2 <= s.size() && s[p] == '\\' && s[p + 1] == 'u') {
+                            p += 2;
+                            unsigned lo = readHex4();
+                            if (lo >= 0xDC00 && lo <= 0xDFFF) {
+                                cp = 0x10000u + (((cp - 0xD800u) << 10) | (lo - 0xDC00u));
+                            }
+                        }
                     }
                     if (cp < 0x80) out.push_back(static_cast<char>(cp));
                     else if (cp < 0x800) {
                         out.push_back(static_cast<char>(0xC0 | (cp >> 6)));
                         out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
-                    } else {
+                    } else if (cp < 0x10000) {
                         out.push_back(static_cast<char>(0xE0 | (cp >> 12)));
+                        out.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
+                        out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+                    } else {
+                        out.push_back(static_cast<char>(0xF0 | (cp >> 18)));
+                        out.push_back(static_cast<char>(0x80 | ((cp >> 12) & 0x3F)));
                         out.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
                         out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
                     }
@@ -228,7 +247,8 @@ private:
         throw std::runtime_error("Unterminated string");
     }
 
-    static Json parseValue(std::string_view s, std::size_t& p) {
+    static Json parseValue(std::string_view s, std::size_t& p, int depth) {
+        if (depth > 64) throw std::runtime_error("JSON nesting depth exceeded");
         skipWs(s, p);
         if (p >= s.size()) return Json(nullptr);
         char c = s[p];
@@ -244,7 +264,7 @@ private:
                 skipWs(s, p);
                 if (p >= s.size() || s[p] != ':') throw std::runtime_error("Expected ':'");
                 ++p;
-                obj[std::move(key)] = parseValue(s, p);
+                obj[std::move(key)] = parseValue(s, p, depth + 1);
                 skipWs(s, p);
                 if (p < s.size() && s[p] == ',') { ++p; continue; }
                 if (p < s.size() && s[p] == '}') { ++p; break; }
@@ -258,7 +278,7 @@ private:
             skipWs(s, p);
             if (p < s.size() && s[p] == ']') { ++p; return Json(std::move(arr)); }
             while (p < s.size()) {
-                arr.push_back(parseValue(s, p));
+                arr.push_back(parseValue(s, p, depth + 1));
                 skipWs(s, p);
                 if (p < s.size() && s[p] == ',') { ++p; continue; }
                 if (p < s.size() && s[p] == ']') { ++p; break; }

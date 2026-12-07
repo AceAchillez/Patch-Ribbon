@@ -35,6 +35,8 @@ void usage() {
         << L"  patch-ribbon apps\n"
         << L"  patch-ribbon route <app PID> \"<output ID>\" [seconds]\n"
         << L"  patch-ribbon engine <app PID> \"<output ID>\" [seconds]\n"
+        << L"  patch-ribbon sum <pid1> <pid2> \"<output ID>\" [seconds]\n"
+        << L"  patch-ribbon mute <app PID> \"<output ID>\" <0|1>\n"
         << L"Press Ctrl+C to stop. The original app playback stays active.\n";
 }
 
@@ -55,6 +57,59 @@ int route(DWORD pid, const Endpoint& output, DWORD seconds) {
     publish(session.status, true);
     std::wcout << L"Route stopped." << std::endl;
     return session.status.failed ? 1 : 0;
+}
+
+int runEngineRoutes(const std::vector<DWORD>& pids, const Endpoint& ep, DWORD seconds) {
+    EngineOptions opts;
+    opts.persistState = false; // Never touch desktop user state from CLI/tests
+    RoutingEngine engine(opts);
+
+    std::vector<std::string> ids;
+    for (DWORD pid : pids) {
+        RouteConfig cfg;
+        cfg.sourceKind = SourceKind::App;
+        cfg.sourcePid = pid;
+        cfg.destEndpointId = ep.id;
+        cfg.destName = ep.name;
+        ids.push_back(engine.addRoute(std::move(cfg)));
+    }
+
+    // Wait up to 4 s for real stream readiness before announcing "Routing to"
+    const ULONGLONG readyDeadline = GetTickCount64() + 4000;
+    bool allReady = false;
+    while (GetTickCount64() < readyDeadline) {
+        allReady = true;
+        for (const auto& id : ids) {
+            std::wstring err;
+            if (engine.hasRouteError(id, err)) {
+                std::wcerr << L"Engine error: " << err << std::endl;
+                return 1;
+            }
+            if (!engine.isRouteRunning(id)) allReady = false;
+        }
+        if (allReady) break;
+        Sleep(50);
+    }
+    if (!allReady) {
+        std::wcerr << L"Timed out waiting for RoutingEngine streams to become ready." << std::endl;
+        return 1;
+    }
+
+    std::wcout << L"Routing to " << ep.name << L" via RoutingEngine (" << ids.size() << L" route(s))" << std::endl;
+    const auto deadline = GetTickCount64() + 1000ULL * seconds;
+    while (GetTickCount64() < deadline) {
+        for (const auto& id : ids) {
+            std::wstring err;
+            if (engine.hasRouteError(id, err)) {
+                std::wcerr << L"Engine fault: " << err << std::endl;
+                return 1;
+            }
+        }
+        Sleep(150);
+    }
+    for (const auto& id : ids) engine.removeRoute(id);
+    std::wcout << L"Route stopped." << std::endl;
+    return 0;
 }
 }
 
@@ -84,24 +139,23 @@ int wmain(int argc, wchar_t* argv[]) {
             const auto output = openEndpoint(enumerator.Get(), argv[3]);
             return route(parseNumber(argv[2]), readEndpoint(output.Get()), argc == 5 ? parseNumber(argv[4]) : 0);
         }
+        if (command == L"mute" && argc == 5) {
+            const DWORD pid = parseNumber(argv[2]);
+            const std::wstring epId = argv[3];
+            const bool doMute = std::wstring_view(argv[4]) == L"1";
+            const bool ok = setSessionMute(enumerator.Get(), pid, epId, doMute);
+            std::wcout << (ok ? L"OK" : L"NOT_FOUND") << std::endl;
+            return ok ? 0 : 1;
+        }
         if (command == L"engine" && (argc == 4 || argc == 5)) {
             const auto output = openEndpoint(enumerator.Get(), argv[3]);
-            const auto ep = readEndpoint(output.Get());
-            const DWORD pid = parseNumber(argv[2]);
-            const DWORD seconds = argc == 5 ? parseNumber(argv[4]) : 10;
-            RoutingEngine engine;
-            RouteConfig cfg;
-            cfg.sourceKind = SourceKind::App;
-            cfg.sourcePid = pid;
-            cfg.destEndpointId = ep.id;
-            cfg.destName = ep.name;
-            const auto id = engine.addRoute(std::move(cfg));
-            std::wcout << L"Routing to " << ep.name << L" via RoutingEngine (" << toWide(id) << L")" << std::endl;
-            const auto deadline = GetTickCount64() + 1000ULL * seconds;
-            while (GetTickCount64() < deadline) Sleep(200);
-            engine.removeRoute(id);
-            std::wcout << L"Route stopped." << std::endl;
-            return 0;
+            return runEngineRoutes({parseNumber(argv[2])}, readEndpoint(output.Get()),
+                argc == 5 ? parseNumber(argv[4]) : 10);
+        }
+        if (command == L"sum" && (argc == 5 || argc == 6)) {
+            const auto output = openEndpoint(enumerator.Get(), argv[4]);
+            return runEngineRoutes({parseNumber(argv[2]), parseNumber(argv[3])}, readEndpoint(output.Get()),
+                argc == 6 ? parseNumber(argv[5]) : 10);
         }
         usage();
         return 2;

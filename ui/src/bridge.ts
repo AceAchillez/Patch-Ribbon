@@ -1,4 +1,4 @@
-import type { EngineState, MeterFrame, RouteMeterReading } from './types';
+import type { DestMeterReading, EngineState, MeterFrame, RouteMeterReading } from './types';
 
 declare global {
   interface Window {
@@ -13,16 +13,35 @@ declare global {
 }
 
 type StateListener = (state: EngineState) => void;
+type IconListener = () => void;
+type MeterPainter = (now: number, dt: number) => void;
 
 class NativeBridge {
   private stateListeners = new Set<StateListener>();
+  private iconListeners = new Set<IconListener>();
+  private meterPainters = new Set<MeterPainter>();
   private routeMeters = new Map<string, RouteMeterReading>();
-  private destMeters = new Map<string, [number, number]>();
+  private destMeters = new Map<string, DestMeterReading>();
   private appPeaks = new Map<number, number>();
+  private iconMap = new Map<string, string>();
   private connected = false;
   private latestState: EngineState | null = null;
+  private rafId = 0;
+  private lastRafTs = 0;
 
   constructor() {
+    // Prevent accidental Explorer file-drop from navigating away from the WebView
+    window.addEventListener('dragover', (e) => {
+      if (!e.dataTransfer?.types.includes('application/x-patchribbon-source')) {
+        e.preventDefault();
+      }
+    });
+    window.addEventListener('drop', (e) => {
+      if (!e.dataTransfer?.types.includes('application/x-patchribbon-source')) {
+        e.preventDefault();
+      }
+    });
+
     const wv = window.chrome?.webview;
     if (wv) {
       this.connected = true;
@@ -35,6 +54,16 @@ class NativeBridge {
           this.stateListeners.forEach((fn) => fn(this.latestState!));
         } else if (payload.type === 'meters' && payload.data) {
           this.ingestMeters(payload.data as MeterFrame);
+        } else if (payload.type === 'icons' && payload.data) {
+          const map = payload.data as Record<string, string>;
+          let changed = false;
+          for (const [k, v] of Object.entries(map)) {
+            if (v && this.iconMap.get(k) !== v) {
+              this.iconMap.set(k, v);
+              changed = true;
+            }
+          }
+          if (changed) this.iconListeners.forEach((fn) => fn());
         }
       });
       this.send('ready', {});
@@ -45,10 +74,38 @@ class NativeBridge {
     return this.connected;
   }
 
+  private ensureRafRunning() {
+    if (this.rafId || this.meterPainters.size === 0) return;
+    this.lastRafTs = performance.now();
+    const tick = (now: number) => {
+      if (this.meterPainters.size === 0) {
+        this.rafId = 0;
+        return;
+      }
+      const dt = Math.min(0.1, Math.max(0.001, (now - this.lastRafTs) / 1000));
+      this.lastRafTs = now;
+      if (!document.hidden) {
+        this.meterPainters.forEach((fn) => fn(now, dt));
+      }
+      this.rafId = requestAnimationFrame(tick);
+    };
+    this.rafId = requestAnimationFrame(tick);
+  }
+
+  registerMeterPainter(fn: MeterPainter): () => void {
+    this.meterPainters.add(fn);
+    this.ensureRafRunning();
+    return () => {
+      this.meterPainters.delete(fn);
+    };
+  }
+
   private ingestMeters(frame: MeterFrame) {
+    const ts = frame.ts ?? performance.now();
     if (frame.routes) {
       for (const [id, arr] of Object.entries(frame.routes)) {
         this.routeMeters.set(id, {
+          ts,
           inL: arr[0] ?? 0,
           inR: arr[1] ?? 0,
           outL: arr[2] ?? 0,
@@ -56,12 +113,21 @@ class NativeBridge {
           rmsL: arr[4] ?? 0,
           rmsR: arr[5] ?? 0,
           clipped: Boolean(arr[6]),
+          inRmsL: arr[7] ?? arr[0] ?? 0,
+          inRmsR: arr[8] ?? arr[1] ?? 0,
         });
       }
     }
     if (frame.dests) {
       for (const [id, arr] of Object.entries(frame.dests)) {
-        this.destMeters.set(id, [arr[0] ?? 0, arr[1] ?? 0]);
+        this.destMeters.set(id, {
+          ts,
+          peakL: arr[0] ?? 0,
+          peakR: arr[1] ?? 0,
+          rmsL: arr[2] ?? arr[0] ?? 0,
+          rmsR: arr[3] ?? arr[1] ?? 0,
+          clipped: Boolean(arr[4]),
+        });
       }
     }
     if (frame.apps) {
@@ -74,8 +140,11 @@ class NativeBridge {
   getRouteMeter(id: string): RouteMeterReading {
     return (
       this.routeMeters.get(id) ?? {
+        ts: 0,
         inL: 0,
         inR: 0,
+        inRmsL: 0,
+        inRmsR: 0,
         outL: 0,
         outR: 0,
         rmsL: 0,
@@ -85,12 +154,25 @@ class NativeBridge {
     );
   }
 
-  getDestMeter(id: string): [number, number] {
-    return this.destMeters.get(id) ?? [0, 0];
+  getDestMeter(id: string): DestMeterReading {
+    return (
+      this.destMeters.get(id) ?? {
+        ts: 0,
+        peakL: 0,
+        peakR: 0,
+        rmsL: 0,
+        rmsR: 0,
+        clipped: false,
+      }
+    );
   }
 
   getAppPeak(pid: number): number {
     return this.appPeaks.get(pid) ?? 0;
+  }
+
+  getIcon(exePath: string): string {
+    return exePath ? this.iconMap.get(exePath) ?? '' : '';
   }
 
   subscribeState(fn: StateListener): () => void {
@@ -98,6 +180,13 @@ class NativeBridge {
     if (this.latestState) fn(this.latestState);
     return () => {
       this.stateListeners.delete(fn);
+    };
+  }
+
+  subscribeIcons(fn: IconListener): () => void {
+    this.iconListeners.add(fn);
+    return () => {
+      this.iconListeners.delete(fn);
     };
   }
 
@@ -109,13 +198,17 @@ class NativeBridge {
   }
 
   addRoute(params: {
-    sourceKind: 'app' | 'capture';
+    sourceKind: 'app' | 'capture' | 'system';
     sourcePid?: number;
     sourceExe?: string;
+    sourceIdentityKey?: string;
     sourceName?: string;
     sourceEndpointId?: string;
     destEndpointId: string;
     destName?: string;
+    srcChL?: number;
+    srcChR?: number;
+    inputMode?: 'stereo' | 'mono_l' | 'mono_r';
     destChL?: number;
     destChR?: number;
   }) {
@@ -134,6 +227,10 @@ class NativeBridge {
     this.send('clearAllRoutes');
   }
 
+  undo() {
+    this.send('undo');
+  }
+
   setPanicMute(muted: boolean) {
     this.send('setPanicMute', { muted });
   }
@@ -142,8 +239,16 @@ class NativeBridge {
     this.send('clearClips');
   }
 
-  setOriginalAppMute(routeId: string, mute: boolean) {
-    this.send('setOriginalAppMute', { routeId, mute });
+  setRestoreOnLaunch(enabled: boolean) {
+    this.send('setRestoreOnLaunch', { enabled });
+  }
+
+  unmuteAppInWindows(routeId: string) {
+    this.send('unmuteAppInWindows', { routeId });
+  }
+
+  openAppVolumeSettings() {
+    this.send('openAppVolumeSettings');
   }
 
   saveSnapshot(slot: number, name: string) {
@@ -156,6 +261,10 @@ class NativeBridge {
 
   clearSnapshot(slot: number) {
     this.send('clearSnapshot', { slot });
+  }
+
+  quitApp() {
+    this.send('quitApp');
   }
 }
 

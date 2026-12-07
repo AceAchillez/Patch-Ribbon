@@ -1,20 +1,22 @@
-import { useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   AppWindow,
-  ArrowRight,
   ArrowLeftRight,
+  ArrowRight,
+  ExternalLink,
+  Globe,
   Mic,
   Pause,
   Play,
   Plus,
+  ShieldCheck,
   Trash2,
   Volume2,
   VolumeX,
-  Waves,
 } from 'lucide-react';
 import { bridge } from '../bridge';
-import type { AudioApp, AudioEndpoint, RouteItem } from '../types';
+import type { AudioApp, AudioEndpoint, InputChannelMode, RouteItem } from '../types';
 import { VfdMeter } from './VfdMeter';
 
 interface SimpleViewProps {
@@ -23,7 +25,173 @@ interface SimpleViewProps {
   outputs: AudioEndpoint[];
   routes: RouteItem[];
   selectedRouteId: string | null;
+  lastDestId: string;
+  onSelectDest: (id: string) => void;
   onSelectRoute: (id: string) => void;
+  onTriggerUndoToast: (msg: string) => void;
+}
+
+// Logarithmic audio taper: 0 dB sits at 75% of slider travel (-60..0 -> 0..0.75, 0..+12 -> 0.75..1.0)
+function dbToSlider(db: number): number {
+  const c = Math.max(-60, Math.min(12, db));
+  if (c <= 0) {
+    const norm = (c + 60) / 60; // 0..1
+    return Math.pow(norm, 1.55) * 75;
+  }
+  return 75 + (c / 12) * 25;
+}
+
+function sliderToDb(pos: number): number {
+  const p = Math.max(0, Math.min(100, pos));
+  if (p <= 75) {
+    const norm = Math.pow(p / 75, 1 / 1.55);
+    return Math.round((-60 + norm * 60) * 2) / 2;
+  }
+  return Math.round(((p - 75) / 25) * 12 * 2) / 2;
+}
+
+function AudioFader({
+  routeId,
+  gainDb,
+}: {
+  routeId: string;
+  gainDb: number;
+}) {
+  const [dragging, setDragging] = useState(false);
+  const [localDb, setLocalDb] = useState(gainDb);
+  const pendingSendRef = useRef<number | null>(null);
+  const rafRef = useRef(0);
+
+  useEffect(() => {
+    if (!dragging) setLocalDb(gainDb);
+  }, [gainDb, dragging]);
+
+  useEffect(() => () => cancelAnimationFrame(rafRef.current), []);
+
+  const scheduleSend = (db: number) => {
+    pendingSendRef.current = db;
+    if (!rafRef.current) {
+      rafRef.current = requestAnimationFrame(() => {
+        rafRef.current = 0;
+        if (pendingSendRef.current !== null) {
+          bridge.updateRoute(routeId, { gainDb: pendingSendRef.current });
+          pendingSendRef.current = null;
+        }
+      });
+    }
+  };
+
+  const shownDb = dragging ? localDb : gainDb;
+
+  return (
+    <div className="fader-group">
+      <Volume2 size={14} style={{ color: 'var(--text-muted)' }} aria-hidden="true" />
+      <input
+        type="range"
+        className="gain-slider"
+        aria-label="Route gain in dB"
+        min={0}
+        max={100}
+        step={0.25}
+        value={dbToSlider(shownDb)}
+        onClick={(e) => e.stopPropagation()}
+        onPointerDown={() => setDragging(true)}
+        onPointerUp={() => setDragging(false)}
+        onBlur={() => setDragging(false)}
+        onDoubleClick={(e) => {
+          e.stopPropagation();
+          setLocalDb(0);
+          bridge.updateRoute(routeId, { gainDb: 0 });
+        }}
+        onWheel={(e) => {
+          e.preventDefault();
+          e.stopPropagation();
+          const step = e.ctrlKey ? 0.1 : 0.5;
+          const next = Math.max(-60, Math.min(12, Math.round((shownDb + (e.deltaY < 0 ? step : -step)) * 10) / 10));
+          setLocalDb(next);
+          scheduleSend(next);
+        }}
+        onChange={(e) => {
+          const next = sliderToDb(Number(e.target.value));
+          setLocalDb(next);
+          scheduleSend(next);
+        }}
+      />
+      <button
+        className="gain-readout"
+        title="Click or double-click fader to reset to 0.0 dB unity (wheel adjusts ±0.5 dB)"
+        onClick={(e) => {
+          e.stopPropagation();
+          setLocalDb(0);
+          bridge.updateRoute(routeId, { gainDb: 0 });
+        }}
+      >
+        {shownDb <= -60 ? '−∞ dB' : `${shownDb > 0 ? '+' : ''}${shownDb.toFixed(1)} dB`}
+      </button>
+    </div>
+  );
+}
+
+// Living RMS-reactive Aqua Splash Signal Ribbon
+function SignalRibbon({ route }: { route: RouteItem }) {
+  const lineRef = useRef<HTMLDivElement | null>(null);
+  const isLive = route.state === 'running';
+  const isMuted = route.state === 'muted' || route.state === 'solo_suppressed';
+  const isWarn =
+    route.state === 'waiting_app' ||
+    route.state === 'waiting_output' ||
+    route.state === 'channel_unavailable' ||
+    route.state === 'retrying';
+  const isErr = route.state === 'error';
+
+  useEffect(() => {
+    if (!isLive) {
+      if (lineRef.current) lineRef.current.style.opacity = '1';
+      return;
+    }
+    return bridge.registerMeterPainter(() => {
+      const m = bridge.getRouteMeter(route.id);
+      const energy = Math.min(1, Math.max(m.rmsL, m.rmsR) * 3.5);
+      if (lineRef.current) {
+        lineRef.current.style.opacity = String(0.42 + energy * 0.58);
+      }
+    });
+  }, [route.id, isLive]);
+
+  const cls = isErr ? 'error' : isWarn ? 'warn' : isMuted ? 'muted' : isLive ? 'live' : '';
+  const statusText =
+    route.state === 'running'
+      ? `${(route.sampleRate / 1000).toFixed(1)}k · ~${route.latencyMs.toFixed(0)}ms`
+      : route.state === 'no_signal'
+        ? 'LIVE · NO SIGNAL'
+        : route.state === 'muted'
+          ? route.autoMutedForSafety
+            ? 'SAFE MUTED'
+            : 'MUTED'
+          : route.state === 'solo_suppressed'
+            ? 'SOLO DIMMED'
+            : route.state === 'waiting_app'
+              ? 'WAITING FOR APP'
+              : route.state === 'waiting_output'
+                ? route.sourceState === 'waiting_output'
+                  ? 'INPUT OFFLINE'
+                  : 'OUTPUT OFFLINE'
+                : route.state === 'channel_unavailable'
+                  ? 'CH UNAVAILABLE'
+                  : route.state === 'retrying'
+                    ? 'RETRYING…'
+                    : route.state === 'error'
+                      ? 'FAULT'
+                      : route.enabled
+                        ? 'CONNECTING…'
+                        : 'PAUSED';
+
+  return (
+    <div className="signal-pipe">
+      <div ref={lineRef} className={`pipe-line ${cls}`} />
+      <span className={`pipe-status-badge ${cls}`}>{statusText}</span>
+    </div>
+  );
 }
 
 export function SimpleView({
@@ -32,18 +200,49 @@ export function SimpleView({
   outputs,
   routes,
   selectedRouteId,
+  lastDestId,
+  onSelectDest,
   onSelectRoute,
+  onTriggerUndoToast,
 }: SimpleViewProps) {
   const [sourceChoice, setSourceChoice] = useState('');
-  const [destChoice, setDestChoice] = useState('');
-  const [dragOver, setDragOver] = useState(false);
+  const [dragDepth, setDragDepth] = useState(0);
+  const [, setIconTick] = useState(0);
 
-  const effectiveDest = destChoice || outputs[0]?.id || '';
+  useEffect(() => bridge.subscribeIcons(() => setIconTick((t) => t + 1)), []);
+
+  // Auto-prune stale source selection and default to loudest/first playing app
+  useEffect(() => {
+    const valid =
+      sourceChoice === 'sys:all' ||
+      (sourceChoice.startsWith('app:') && apps.some((a) => `app:${a.pid}` === sourceChoice)) ||
+      (sourceChoice.startsWith('cap:') && inputs.some((i) => `cap:${i.id}` === sourceChoice));
+    if (!valid) {
+      const playing = apps.find((a) => a.active);
+      setSourceChoice(playing ? `app:${playing.pid}` : '');
+    }
+  }, [apps, inputs, sourceChoice]);
+
+  const effectiveDest = useMemo(() => {
+    if (lastDestId && outputs.some((o) => o.id === lastDestId)) return lastDestId;
+    return outputs.find((o) => o.isDefault)?.id ?? outputs[0]?.id ?? '';
+  }, [lastDestId, outputs]);
+
+  const selectedAppForPicker = sourceChoice.startsWith('app:')
+    ? apps.find((a) => `app:${a.pid}` === sourceChoice)
+    : undefined;
 
   const handleQuickPatch = () => {
     if (!sourceChoice || !effectiveDest) return;
     const destEp = outputs.find((o) => o.id === effectiveDest);
-    if (sourceChoice.startsWith('app:')) {
+    if (sourceChoice === 'sys:all') {
+      bridge.addRoute({
+        sourceKind: 'system',
+        sourceName: 'System Audio (All Apps)',
+        destEndpointId: effectiveDest,
+        destName: destEp?.name,
+      });
+    } else if (sourceChoice.startsWith('app:')) {
       const pid = Number(sourceChoice.slice(4));
       const app = apps.find((a) => a.pid === pid);
       if (!app) return;
@@ -51,6 +250,7 @@ export function SimpleView({
         sourceKind: 'app',
         sourcePid: app.pid,
         sourceExe: app.exe,
+        sourceIdentityKey: app.identityKey,
         sourceName: app.name,
         destEndpointId: effectiveDest,
         destName: destEp?.name,
@@ -71,7 +271,7 @@ export function SimpleView({
 
   const handleDrop = (e: React.DragEvent) => {
     e.preventDefault();
-    setDragOver(false);
+    setDragDepth(0);
     const raw = e.dataTransfer.getData('application/x-patchribbon-source');
     if (!raw || !effectiveDest) return;
     try {
@@ -87,44 +287,76 @@ export function SimpleView({
     }
   };
 
+  // Active destination buses (for pre-limiter Master VFD Meters!)
+  const activeDestBuses = useMemo(() => {
+    const ids = new Set(routes.filter((r) => r.enabled).map((r) => r.destEndpointId));
+    return outputs.filter((o) => ids.has(o.id));
+  }, [routes, outputs]);
+
+  const firstPlayingApp = apps.find((a) => a.active);
+  const altOutputForPlaying = firstPlayingApp
+    ? outputs.find((o) => o.id !== firstPlayingApp.endpointId) ?? outputs[0]
+    : outputs[0];
+  const defaultMic = inputs.find((i) => i.isDefault) ?? inputs[0];
+
   const appIconFor = (route: RouteItem) => {
     if (route.sourceKind !== 'app') return '';
-    return apps.find((a) => a.pid === route.sourcePid)?.icon || '';
+    const app = apps.find(
+      (a) =>
+        (route.sourceIdentityKey && a.identityKey === route.sourceIdentityKey) ||
+        a.pid === route.sourcePid,
+    );
+    return app ? bridge.getIcon(app.exePath) : '';
   };
 
   return (
     <div
       className="workspace-scroll"
-      onDragOver={(e) => {
-        e.preventDefault();
-        setDragOver(true);
+      role="tabpanel"
+      aria-label="Simple routing view"
+      onDragEnter={(e) => {
+        if (e.dataTransfer.types.includes('application/x-patchribbon-source')) {
+          e.preventDefault();
+          setDragDepth((d) => d + 1);
+        }
       }}
-      onDragLeave={() => setDragOver(false)}
+      onDragOver={(e) => {
+        if (e.dataTransfer.types.includes('application/x-patchribbon-source')) {
+          e.preventDefault();
+        }
+      }}
+      onDragLeave={() => setDragDepth((d) => Math.max(0, d - 1))}
       onDrop={handleDrop}
     >
-      {/* Quick Patch Bar */}
+      {/* Unified Quick Patch Bar */}
       <div
         className="quick-patch"
-        style={dragOver ? { borderColor: 'var(--accent)', boxShadow: '0 0 18px var(--accent-glow)' } : undefined}
+        style={
+          dragDepth > 0
+            ? { borderColor: 'var(--accent)', boxShadow: '0 0 18px var(--accent-glow)' }
+            : undefined
+        }
       >
         <span className="quick-patch-label">Patch</span>
         <select
           className="select-vfd"
+          aria-label="Choose source application or microphone"
           value={sourceChoice}
           onChange={(e) => setSourceChoice(e.target.value)}
         >
-          <option value="">Choose an app or microphone…</option>
+          <option value="">Choose an app, mic, or system audio…</option>
+          <option value="sys:all">System Audio (All Apps · starts muted)</option>
           {apps.length > 0 && (
-            <optgroup label="Playing & Idle Apps">
+            <optgroup label="Applications">
               {apps.map((a) => (
-                <option key={a.pid} value={`app:${a.pid}`}>
-                  {a.name} ({a.active ? 'Playing' : 'Idle'}) · PID {a.pid}
+                <option key={a.identityKey || a.pid} value={`app:${a.pid}`}>
+                  {a.name} ({a.active ? 'Playing' : 'Idle'})
                 </option>
               ))}
             </optgroup>
           )}
           {inputs.length > 0 && (
-            <optgroup label="Mics & Hardware Inputs">
+            <optgroup label="Mics & Hardware Inputs (start muted)">
               {inputs.map((i) => (
                 <option key={i.id} value={`cap:${i.id}`}>
                   {i.name} ({i.channels}ch)
@@ -134,19 +366,26 @@ export function SimpleView({
           )}
         </select>
 
-        <ArrowRight size={15} style={{ color: 'var(--accent)', flexShrink: 0 }} />
+        <ArrowRight size={15} style={{ color: 'var(--accent)', flexShrink: 0 }} aria-hidden="true" />
 
         <select
           className="select-vfd"
+          aria-label="Choose destination playback output"
           value={effectiveDest}
-          onChange={(e) => setDestChoice(e.target.value)}
+          onChange={(e) => onSelectDest(e.target.value)}
         >
           {outputs.length === 0 && <option value="">No playback outputs detected</option>}
-          {outputs.map((o) => (
-            <option key={o.id} value={o.id}>
-              {o.name} {o.channels > 2 ? `(${o.channels}ch)` : ''}
-            </option>
-          ))}
+          {outputs.map((o) => {
+            const isSameAsApp = selectedAppForPicker && selectedAppForPicker.endpointId === o.id;
+            return (
+              <option key={o.id} value={o.id}>
+                {o.name}
+                {o.isVirtual ? ' [VIRTUAL]' : ''}
+                {o.channels > 2 ? ` (${o.channels}ch)` : ''}
+                {isSameAsApp ? ' — already playing here' : ''}
+              </option>
+            );
+          })}
         </select>
 
         <button
@@ -160,87 +399,193 @@ export function SimpleView({
         {routes.length > 0 && (
           <button
             className="btn-ghost"
-            title="Remove all routes"
-            onClick={() => bridge.clearAllRoutes()}
+            title="Clear all routes (undoable with Ctrl+Z)"
+            onClick={() => {
+              bridge.clearAllRoutes();
+              onTriggerUndoToast('Cleared all routes');
+            }}
           >
             Clear All
           </button>
         )}
       </div>
 
-      {/* Empty Stage */}
+      {/* Output Bus Master VFD Meters (pre-limiter all-channel clip) */}
+      {activeDestBuses.length > 0 && (
+        <div className="bus-bar" aria-label="Active Output Bus Master Meters">
+          {activeDestBuses.map((bus) => (
+            <div key={bus.id} className="bus-card">
+              <div className="bus-card-hdr">
+                <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                  BUS · {bus.name}
+                </span>
+                <span className="mono" style={{ fontSize: 10.5, color: 'var(--text-muted)' }}>
+                  {bus.channels}ch
+                </span>
+              </div>
+              <VfdMeter
+                destId={bus.id}
+                stage="master"
+                label="SUM / PRE-LIMITER"
+                clipped={bus.busClipped}
+                onClearClip={() => bridge.clearClips()}
+                compact
+              />
+            </div>
+          ))}
+        </div>
+      )}
+
+      {/* Empty Stage — 3 Actionable One-Click Recipes */}
       {routes.length === 0 ? (
-        <div className="empty-stage">
-          <div className="empty-icon">
-            <Waves size={24} />
+        <div className="recipes-stage">
+          <div className="recipes-head">
+            <h2>Start with a Patch Recipe</h2>
+            <p>
+              Pick a one-click starting patch below, click <strong>+</strong> on any live source in
+              the left rail, or switch to <strong>Matrix</strong> (<code>Ctrl+M</code>) for full
+              channel crosspoints.
+            </p>
           </div>
-          <h2>Ready to patch</h2>
-          <p>
-            Click <strong>+</strong> next to any app or microphone in the left rail, drag a source
-            onto this deck, or use the quick patch bar above. Switch to <strong>Matrix</strong>{' '}
-            anytime for full Omnibus-style channel patching.
-          </p>
+          <div className="recipes-grid">
+            <button
+              className="recipe-card"
+              disabled={!firstPlayingApp || !altOutputForPlaying}
+              onClick={() => {
+                if (!firstPlayingApp || !altOutputForPlaying) return;
+                onSelectDest(altOutputForPlaying.id);
+                bridge.addRoute({
+                  sourceKind: 'app',
+                  sourcePid: firstPlayingApp.pid,
+                  sourceExe: firstPlayingApp.exe,
+                  sourceIdentityKey: firstPlayingApp.identityKey,
+                  sourceName: firstPlayingApp.name,
+                  destEndpointId: altOutputForPlaying.id,
+                  destName: altOutputForPlaying.name,
+                });
+              }}
+            >
+              <span className="recipe-title">
+                <AppWindow size={15} /> Route Active App
+              </span>
+              <span className="recipe-desc">
+                {firstPlayingApp && altOutputForPlaying
+                  ? `Patch ${firstPlayingApp.name} → ${altOutputForPlaying.name} with isolated process loopback.`
+                  : 'Play audio in Chrome, Spotify, or Discord to enable instant one-click routing.'}
+              </span>
+            </button>
+
+            <button
+              className="recipe-card"
+              disabled={!defaultMic || !effectiveDest}
+              onClick={() => {
+                if (!defaultMic || !effectiveDest) return;
+                const dst = outputs.find((o) => o.id === effectiveDest);
+                bridge.addRoute({
+                  sourceKind: 'capture',
+                  sourceEndpointId: defaultMic.id,
+                  sourceName: defaultMic.name,
+                  destEndpointId: effectiveDest,
+                  destName: dst?.name,
+                });
+              }}
+            >
+              <span className="recipe-title">
+                <Mic size={15} /> Monitor Mic Safely
+              </span>
+              <span className="recipe-desc">
+                {defaultMic
+                  ? `Patch ${defaultMic.name} starting muted so you can check input levels before unmuting.`
+                  : 'Connect a microphone or audio interface to monitor it safely.'}
+              </span>
+            </button>
+
+            <button
+              className="recipe-card"
+              disabled={!effectiveDest}
+              onClick={() => {
+                if (!effectiveDest) return;
+                const dst = outputs.find((o) => o.id === effectiveDest);
+                bridge.addRoute({
+                  sourceKind: 'system',
+                  sourceName: 'System Audio (All Apps)',
+                  destEndpointId: effectiveDest,
+                  destName: dst?.name,
+                });
+              }}
+            >
+              <span className="recipe-title">
+                <Globe size={15} /> Capture System Audio
+              </span>
+              <span className="recipe-desc">
+                Route all Windows desktop audio (excluding Patch Ribbon) into a secondary monitor or
+                virtual cable. Starts muted for loop safety.
+              </span>
+            </button>
+          </div>
         </div>
       ) : (
         <div className="routes-stack">
           {routes.map((route) => {
             const icon = appIconFor(route);
-            const isLive = route.state === 'running';
-            const isWarn = route.state === 'waiting_app' || route.state === 'waiting_output';
+            const destEp = outputs.find((o) => o.id === route.destEndpointId);
+            const destChCount = destEp?.channels ?? 2;
+            const isWarn =
+              route.state === 'waiting_app' ||
+              route.state === 'waiting_output' ||
+              route.state === 'channel_unavailable' ||
+              route.state === 'retrying';
             const isErr = route.state === 'error';
-            const pipeClass = isErr ? 'error' : isWarn ? 'warn' : isLive ? 'live' : '';
-            const statusText =
-              route.state === 'running'
-                ? `${(route.sampleRate / 1000).toFixed(1)}k · ${route.latencyMs.toFixed(0)}ms`
-                : route.state === 'muted'
-                  ? 'MUTED'
-                  : route.state === 'waiting_app'
-                    ? 'WAITING FOR APP'
-                    : route.state === 'waiting_output'
-                      ? 'OUTPUT OFFLINE'
-                      : route.state === 'error'
-                        ? 'FAULT'
-                        : 'PAUSED';
 
             return (
               <div
                 key={route.id}
+                tabIndex={0}
                 className={`route-strip state-${route.state} ${
                   selectedRouteId === route.id ? 'selected' : ''
                 }`}
                 onClick={() => onSelectRoute(route.id)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter' || e.key === ' ') {
+                    onSelectRoute(route.id);
+                  }
+                }}
               >
                 {/* Top Patch Header */}
                 <div className="route-top">
                   <div className="route-endpoint-pill">
                     <div className="source-icon">
                       {route.sourceKind === 'capture' ? (
-                        <Mic size={15} />
+                        <Mic size={14} />
+                      ) : route.sourceKind === 'system' ? (
+                        <Globe size={14} />
                       ) : icon ? (
                         <img src={icon} alt="" />
                       ) : (
-                        <AppWindow size={15} />
+                        <AppWindow size={14} />
                       )}
                     </div>
                     <div className="route-endpoint-meta">
-                      <span className="route-endpoint-title">{route.sourceName || route.sourceExe}</span>
+                      <span className="route-endpoint-title">
+                        {route.sourceName || route.sourceExe}
+                      </span>
                       <span className="route-endpoint-sub">
                         {route.sourceKind === 'app'
-                          ? `APP · PID ${route.sourcePid || '—'}`
-                          : 'HARDWARE INPUT'}
+                          ? 'APP LOOPBACK'
+                          : route.sourceKind === 'system'
+                            ? 'SYSTEM LOOPBACK'
+                            : `INPUT · ${route.inputMode === 'stereo' ? `CH ${route.srcChL + 1}/${route.srcChR + 1}` : route.inputMode === 'mono_l' ? `CH ${route.srcChL + 1} MONO` : `CH ${route.srcChR + 1} MONO`}`}
                       </span>
                     </div>
                   </div>
 
-                  {/* Animated Signal Flow Connector */}
-                  <div className="signal-pipe">
-                    <div className={`pipe-line ${pipeClass}`} />
-                    <span className={`pipe-status-badge ${pipeClass}`}>{statusText}</span>
-                  </div>
+                  {/* Living Signal Ribbon */}
+                  <SignalRibbon route={route} />
 
                   {/* Live-switchable Output Selector */}
                   <select
                     className="select-vfd route-dest-select"
+                    aria-label={`Destination output for ${route.sourceName}`}
                     value={route.destEndpointId}
                     onClick={(e) => e.stopPropagation()}
                     onChange={(e) =>
@@ -253,6 +598,7 @@ export function SimpleView({
                     {outputs.map((o) => (
                       <option key={o.id} value={o.id}>
                         {o.name}
+                        {o.isVirtual ? ' [VIRTUAL]' : ''}
                       </option>
                     ))}
                   </select>
@@ -260,6 +606,7 @@ export function SimpleView({
                   <div className="route-actions-top">
                     <button
                       className={`hw-btn ${route.enabled ? 'accent-on' : ''}`}
+                      aria-pressed={route.enabled}
                       title={route.enabled ? 'Pause route' : 'Resume route'}
                       onClick={(e) => {
                         e.stopPropagation();
@@ -270,10 +617,12 @@ export function SimpleView({
                     </button>
                     <button
                       className="hw-btn"
-                      title="Remove route"
+                      aria-label={`Remove route ${route.sourceName}`}
+                      title="Remove route (Ctrl+Z to undo)"
                       onClick={(e) => {
                         e.stopPropagation();
                         bridge.removeRoute(route.id);
+                        onTriggerUndoToast(`Removed ${route.sourceName}`);
                       }}
                     >
                       <Trash2 size={13} />
@@ -283,11 +632,11 @@ export function SimpleView({
 
                 {/* 60 FPS VFD Meters Deck */}
                 <div className="meters-deck">
-                  <VfdMeter routeId={route.id} stage="input" label="INPUT PRE-FADER" />
+                  <VfdMeter routeId={route.id} stage="input" label="INPUT (PRE-FADER)" />
                   <VfdMeter
                     routeId={route.id}
                     stage="output"
-                    label={`OUTPUT CH ${route.destChL + 1}/${route.destChR + 1}`}
+                    label={`SEND (POST-FADER · CH ${route.destChL + 1}${route.destChL === route.destChR ? '' : `/${route.destChR + 1}`})`}
                     clipped={route.clipped}
                     onClearClip={() => bridge.clearClips()}
                   />
@@ -295,41 +644,55 @@ export function SimpleView({
 
                 {/* Strip Fader & Tactile Controls */}
                 <div className="strip-controls">
-                  <div className="fader-group">
-                    <Volume2 size={14} style={{ color: 'var(--text-muted)' }} />
-                    <input
-                      type="range"
-                      className="gain-slider"
-                      min={-60}
-                      max={12}
-                      step={0.5}
-                      value={route.gainDb}
-                      onClick={(e) => e.stopPropagation()}
-                      onDoubleClick={(e) => {
-                        e.stopPropagation();
-                        bridge.updateRoute(route.id, { gainDb: 0 });
-                      }}
-                      onChange={(e) =>
-                        bridge.updateRoute(route.id, { gainDb: Number(e.target.value) })
-                      }
-                    />
-                    <button
-                      className="gain-readout"
-                      title="Click to reset to 0.0 dB unity"
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        bridge.updateRoute(route.id, { gainDb: 0 });
-                      }}
-                    >
-                      {route.gainDb <= -60
-                        ? '−∞ dB'
-                        : `${route.gainDb > 0 ? '+' : ''}${route.gainDb.toFixed(1)} dB`}
-                    </button>
-                  </div>
+                  <AudioFader routeId={route.id} gainDb={route.gainDb} />
 
                   <div className="tactile-group">
+                    {/* Input channel mode selector for hardware mics/interfaces */}
+                    {route.sourceKind === 'capture' && (
+                      <select
+                        className="select-compact"
+                        aria-label="Input channel mode"
+                        value={route.inputMode}
+                        onClick={(e) => e.stopPropagation()}
+                        onChange={(e) =>
+                          bridge.updateRoute(route.id, {
+                            inputMode: e.target.value as InputChannelMode,
+                          })
+                        }
+                      >
+                        <option value="stereo">In 1–2 Stereo</option>
+                        <option value="mono_l">In Ch 1 Mono</option>
+                        <option value="mono_r">In Ch 2 Mono</option>
+                      </select>
+                    )}
+
+                    {/* Output channel pair selector for multichannel outputs */}
+                    {destChCount > 2 && (
+                      <select
+                        className="select-compact"
+                        aria-label="Destination channel pair"
+                        value={`${route.destChL}-${route.destChR}`}
+                        onClick={(e) => e.stopPropagation()}
+                        onChange={(e) => {
+                          const [l, r] = e.target.value.split('-').map(Number);
+                          bridge.updateRoute(route.id, { destChL: l, destChR: r });
+                        }}
+                      >
+                        {Array.from({ length: Math.ceil(destChCount / 2) }, (_, p) => {
+                          const l = p * 2;
+                          const r = l + 1 < destChCount ? l + 1 : l;
+                          return (
+                            <option key={p} value={`${l}-${r}`}>
+                              {l === r ? `Out Ch ${l + 1} (Mono)` : `Out Ch ${l + 1}–${r + 1}`}
+                            </option>
+                          );
+                        })}
+                      </select>
+                    )}
+
                     <button
                       className={`hw-btn ${route.muted ? 'mute-on' : ''}`}
+                      aria-pressed={route.muted}
                       title="Mute route (smooth 15ms ramp)"
                       onClick={(e) => {
                         e.stopPropagation();
@@ -340,7 +703,8 @@ export function SimpleView({
                     </button>
                     <button
                       className={`hw-btn ${route.solo ? 'solo-on' : ''}`}
-                      title="Solo route"
+                      aria-pressed={route.solo}
+                      title={`Solo on ${route.destName} only (does not mute other outputs)`}
                       onClick={(e) => {
                         e.stopPropagation();
                         bridge.updateRoute(route.id, { solo: !route.solo });
@@ -350,6 +714,7 @@ export function SimpleView({
                     </button>
                     <button
                       className={`hw-btn ${route.swapLR ? 'accent-on' : ''}`}
+                      aria-pressed={route.swapLR}
                       title="Swap Left / Right channels"
                       onClick={(e) => {
                         e.stopPropagation();
@@ -360,6 +725,7 @@ export function SimpleView({
                     </button>
                     <button
                       className={`hw-btn ${route.mono ? 'accent-on' : ''}`}
+                      aria-pressed={route.mono}
                       title="Sum stereo to mono"
                       onClick={(e) => {
                         e.stopPropagation();
@@ -371,45 +737,63 @@ export function SimpleView({
                   </div>
                 </div>
 
-                {/* Actionable Signal Trace Alerts */}
-                {route.doubleMonitoring && (
-                  <div className="route-alert" onClick={(e) => e.stopPropagation()}>
+                {/* Feedback Safety Guard Notice */}
+                {route.autoMutedForSafety && route.muted && (
+                  <div className="route-alert info" onClick={(e) => e.stopPropagation()}>
                     <div className="route-alert-left">
-                      <AlertTriangle size={14} style={{ color: 'var(--warn)', flexShrink: 0 }} />
+                      <ShieldCheck size={14} style={{ color: 'var(--accent)', flexShrink: 0 }} />
                       <span>
-                        <strong>Double monitoring:</strong> {route.sourceName} is also unmuted on{' '}
-                        <strong>{route.originalEndpointName}</strong>.
+                        Started muted to prevent acoustic or digital feedback. Check levels above,
+                        then unmute when ready.
                       </span>
                     </div>
                     <button
                       className="btn-alert-action"
-                      onClick={() => bridge.setOriginalAppMute(route.id, true)}
+                      onClick={() => bridge.updateRoute(route.id, { muted: false })}
                     >
-                      Mute Original
+                      Unmute Now
                     </button>
                   </div>
                 )}
 
-                {!route.doubleMonitoring &&
-                  route.sourceKind === 'app' &&
-                  route.originalMuted &&
-                  route.state === 'running' && (
-                    <div className="route-alert info" onClick={(e) => e.stopPropagation()}>
-                      <div className="route-alert-left">
-                        <VolumeX size={14} style={{ color: 'var(--accent)', flexShrink: 0 }} />
-                        <span>
-                          Original Windows session on <strong>{route.originalEndpointName}</strong> is
-                          muted (clean isolated route).
-                        </span>
-                      </div>
-                      <button
-                        className="btn-ghost"
-                        onClick={() => bridge.setOriginalAppMute(route.id, false)}
-                      >
-                        Unmute Original
-                      </button>
+                {/* Honest Windows Mixer Mute Rescue (verified: Windows mutes Process Loopback when app is muted!) */}
+                {route.sourceKind === 'app' && route.originalMuted && (
+                  <div className="route-alert" onClick={(e) => e.stopPropagation()}>
+                    <div className="route-alert-left">
+                      <AlertTriangle size={14} style={{ color: 'var(--warn)', flexShrink: 0 }} />
+                      <span>
+                        <strong>{route.sourceName} is muted in Windows Volume Mixer.</strong> Windows
+                        silences app capture while an app is muted.
+                      </span>
                     </div>
-                  )}
+                    <button
+                      className="btn-alert-action"
+                      onClick={() => bridge.unmuteAppInWindows(route.id)}
+                    >
+                      Unmute in Windows
+                    </button>
+                  </div>
+                )}
+
+                {/* Honest Double-Monitoring Guidance (redirect original app via Windows App Volume) */}
+                {route.doubleMonitoring && !route.originalMuted && (
+                  <div className="route-alert" onClick={(e) => e.stopPropagation()}>
+                    <div className="route-alert-left">
+                      <AlertTriangle size={14} style={{ color: 'var(--warn)', flexShrink: 0 }} />
+                      <span>
+                        <strong>Double monitoring:</strong> {route.sourceName} is already playing on{' '}
+                        <strong>{route.originalEndpointName}</strong>. Choose another output here or
+                        move the app's original playback to a virtual cable in Windows Sound.
+                      </span>
+                    </div>
+                    <button
+                      className="btn-ghost"
+                      onClick={() => bridge.openAppVolumeSettings()}
+                    >
+                      <ExternalLink size={12} /> Windows App Volume
+                    </button>
+                  </div>
+                )}
 
                 {(isWarn || isErr) && (
                   <div
@@ -420,6 +804,14 @@ export function SimpleView({
                       <AlertTriangle size={14} style={{ flexShrink: 0 }} />
                       <span>{route.reason}</span>
                     </div>
+                    {route.state === 'channel_unavailable' && (
+                      <button
+                        className="btn-alert-action"
+                        onClick={() => bridge.updateRoute(route.id, { destChL: 0, destChR: 1 })}
+                      >
+                        Remap to Ch 1–2
+                      </button>
+                    )}
                   </div>
                 )}
               </div>

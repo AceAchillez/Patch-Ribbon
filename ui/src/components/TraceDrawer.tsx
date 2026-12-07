@@ -5,21 +5,31 @@ import type { RouteItem } from '../types';
 interface TraceDrawerProps {
   route: RouteItem | undefined;
   routeCount: number;
+  mmcssActive: boolean;
   anyClip: boolean;
+  saveError: string;
 }
 
-export function TraceDrawer({ route, routeCount, anyClip }: TraceDrawerProps) {
+export function TraceDrawer({
+  route,
+  routeCount,
+  mmcssActive,
+  anyClip,
+  saveError,
+}: TraceDrawerProps) {
   if (!route) {
     return (
-      <footer className="trace-drawer">
+      <footer className="trace-drawer" aria-label="Signal Trace">
         <div className="trace-stages">
-          <Activity size={13} style={{ color: 'var(--accent)' }} />
-          <span style={{ color: 'var(--text-muted)' }}>
-            Signal Trace · Select or create a route to inspect live stage health, clock latency, and buffer counters.
+          <Activity size={13} style={{ color: 'var(--accent)', flexShrink: 0 }} />
+          <span style={{ color: 'var(--text-secondary)' }}>
+            {saveError
+              ? `Save warning: ${saveError}`
+              : 'Signal Trace · Select or create a route to inspect independent Source, Engine, and Output health.'}
           </span>
         </div>
         <div className="trace-metrics">
-          <span>Engine: 48.0 kHz 32-bit Float · MMCSS Pro Audio</span>
+          <span>Engine: 48.0 kHz Float · {mmcssActive ? 'MMCSS Pro Audio' : 'Standby'}</span>
           <span>Routes: {routeCount}</span>
         </div>
       </footer>
@@ -27,30 +37,50 @@ export function TraceDrawer({ route, routeCount, anyClip }: TraceDrawerProps) {
   }
 
   const srcCls =
-    route.state === 'waiting_app' ? 'warn' : route.state === 'error' ? 'err' : 'ok';
+    route.sourceState === 'error'
+      ? 'err'
+      : route.sourceState === 'waiting_app' ||
+          route.sourceState === 'waiting_output' ||
+          route.sourceState === 'retrying'
+        ? 'warn'
+        : 'ok';
   const dstCls =
-    route.state === 'waiting_output' ? 'warn' : route.state === 'error' ? 'err' : 'ok';
+    route.destState === 'error'
+      ? 'err'
+      : route.destState === 'waiting_output' ||
+          route.destState === 'retrying' ||
+          route.state === 'channel_unavailable'
+        ? 'warn'
+        : 'ok';
 
   return (
-    <footer className="trace-drawer">
+    <footer className="trace-drawer" aria-label="Signal Trace">
       <div className="trace-stages">
         <Activity size={13} style={{ color: 'var(--accent)', flexShrink: 0 }} />
-        <span className={`stage-chip ${srcCls}`}>{route.sourceName}</span>
-        <ChevronRight size={12} style={{ color: 'var(--text-muted)', flexShrink: 0 }} />
-        <span className="stage-chip ok">
-          {(route.sampleRate / 1000).toFixed(1)}k Float · {route.bufferFrames || 480}f
+        <span className={`stage-chip ${srcCls}`} title={`Source state: ${route.sourceState}`}>
+          {route.sourceName}
+          {route.sourceKind === 'app' && route.sourcePid ? ` (#${route.sourcePid})` : ''}
         </span>
         <ChevronRight size={12} style={{ color: 'var(--text-muted)', flexShrink: 0 }} />
-        <span className={`stage-chip ${dstCls}`}>
-          {route.destName} (Ch {route.destChL + 1}/{route.destChR + 1})
+        <span className="stage-chip ok" title="Measured ring fill and drift resampler trim">
+          {(route.sampleRate / 1000).toFixed(1)}k · Q {route.measuredFillFrames}f ·{' '}
+          {route.driftPpm >= 0 ? '+' : ''}
+          {route.driftPpm.toFixed(0)} ppm
+        </span>
+        <ChevronRight size={12} style={{ color: 'var(--text-muted)', flexShrink: 0 }} />
+        <span className={`stage-chip ${dstCls}`} title={`Output state: ${route.destState}`}>
+          {route.destName} (Ch {route.destChL + 1}
+          {route.destChL === route.destChR ? '' : `/${route.destChR + 1}`})
         </span>
       </div>
 
       <div className="trace-metrics">
-        <span>Lat ~{route.latencyMs.toFixed(1)} ms</span>
-        <span>Underruns {route.underruns}</span>
-        <span>Overruns {route.overruns}</span>
-        <span>Disc {route.discontinuities}</span>
+        <span>~{route.latencyMs > 0 ? route.latencyMs.toFixed(1) : '—'} ms est</span>
+        <span>Buf {route.bufferFrames ? `${route.bufferFrames}f` : '—'}</span>
+        <span>
+          XRuns {route.underruns}/{route.overruns}/{route.hardResets}
+        </span>
+        <span>{mmcssActive ? 'MMCSS' : 'Normal prio'}</span>
         {anyClip && (
           <button className="clip-tag" onClick={() => bridge.clearClips()}>
             Clear Clips

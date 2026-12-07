@@ -10,17 +10,13 @@
 #include <array>
 #include <cmath>
 #include <cwctype>
+#include <deque>
 #include <filesystem>
 #include <fstream>
+#include <unordered_set>
 
 namespace patch_ribbon {
 namespace {
-
-constexpr std::size_t kRingSize = 8192; // power of two
-constexpr std::size_t kRingMask = kRingSize - 1;
-constexpr std::size_t kTargetPrefill = 768;   // ~16 ms at 48 kHz
-constexpr std::size_t kDriftHighMark = 2048;  // ~42 ms gentle trim threshold
-constexpr std::size_t kHardOverrunMark = 6144;
 
 inline float dbToLinear(float db) {
     if (db <= -60.0f) return 0.0f;
@@ -33,12 +29,14 @@ inline float softLimit(float x) {
     return (x > 0.0f ? 1.0f : -1.0f) * (0.98f + 0.02f * std::tanh((ax - 0.98f) / 0.02f));
 }
 
-bool equalsIgnoreCase(std::wstring_view a, std::wstring_view b) {
-    if (a.size() != b.size()) return false;
-    for (std::size_t i = 0; i < a.size(); ++i) {
-        if (std::towlower(a[i]) != std::towlower(b[i])) return false;
-    }
-    return true;
+std::wstring toLowerW(std::wstring_view s) {
+    std::wstring out(s);
+    std::transform(out.begin(), out.end(), out.begin(), [](wchar_t c) { return static_cast<wchar_t>(std::towlower(c)); });
+    return out;
+}
+
+bool containsI(std::wstring_view hay, std::wstring_view needle) {
+    return toLowerW(hay).find(toLowerW(needle)) != std::wstring::npos;
 }
 
 bool includesRouterProcess(DWORD source) {
@@ -95,83 +93,6 @@ struct AtomicMeter {
     }
 };
 
-// Lock-free SPSC stereo ring buffer with adaptive clock-drift trim
-class StereoRing {
-public:
-    void reset() {
-        readPos.store(writePos.load(std::memory_order_acquire), std::memory_order_release);
-        primed.store(false, std::memory_order_release);
-    }
-
-    void push(const Stereo* frames, UINT32 count, std::atomic<unsigned>& overruns) {
-        if (!count) return;
-        const std::size_t w = writePos.load(std::memory_order_relaxed);
-        const std::size_t r = readPos.load(std::memory_order_acquire);
-        const std::size_t used = w - r;
-        if (used + count > kRingSize - 1) {
-            // Advance read cursor softly to keep recent audio instead of wiping to silence
-            const std::size_t newR = (w + count) - kTargetPrefill;
-            readPos.store(newR, std::memory_order_release);
-            ++overruns;
-        }
-        std::size_t pos = w;
-        if (frames) {
-            for (UINT32 i = 0; i < count; ++i) {
-                buffer[pos & kRingMask] = frames[i];
-                ++pos;
-            }
-        } else {
-            for (UINT32 i = 0; i < count; ++i) {
-                buffer[pos & kRingMask] = Stereo{0.0f, 0.0f};
-                ++pos;
-            }
-        }
-        writePos.store(pos, std::memory_order_release);
-    }
-
-    bool pop(Stereo* out, UINT32 count, std::atomic<unsigned>& underruns) {
-        std::size_t r = readPos.load(std::memory_order_relaxed);
-        const std::size_t w = writePos.load(std::memory_order_acquire);
-        std::size_t avail = w - r;
-
-        if (!primed.load(std::memory_order_relaxed)) {
-            if (avail < std::max<std::size_t>(kTargetPrefill, count)) {
-                std::fill(out, out + count, Stereo{0.0f, 0.0f});
-                return false;
-            }
-            primed.store(true, std::memory_order_relaxed);
-        }
-
-        // Gentle clock-drift correction: trim 1 frame if drifting high
-        if (avail > kHardOverrunMark) {
-            r = w - kTargetPrefill;
-            avail = w - r;
-        } else if (avail > kDriftHighMark && avail > count + 2) {
-            ++r;
-            --avail;
-        }
-
-        const std::size_t take = std::min<std::size_t>(avail, count);
-        for (std::size_t i = 0; i < take; ++i) {
-            out[i] = buffer[(r + i) & kRingMask];
-        }
-        readPos.store(r + take, std::memory_order_release);
-
-        if (take < count) {
-            std::fill(out + take, out + count, Stereo{0.0f, 0.0f});
-            primed.store(false, std::memory_order_relaxed);
-            ++underruns;
-        }
-        return take > 0;
-    }
-
-private:
-    std::array<Stereo, kRingSize> buffer{};
-    std::atomic<std::size_t> readPos{0};
-    std::atomic<std::size_t> writePos{0};
-    std::atomic<bool> primed{false};
-};
-
 std::string base64Encode(const BYTE* data, std::size_t len) {
     static constexpr char kTable[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     std::string out;
@@ -218,12 +139,34 @@ private:
     ULONG_PTR token = 0;
 };
 
+inline uint32_t packChannels(unsigned chL, unsigned chR) {
+    return ((chL & 0xFFFFu) << 16) | (chR & 0xFFFFu);
+}
+
+inline unsigned unpackChL(uint32_t packed) { return (packed >> 16) & 0xFFFFu; }
+inline unsigned unpackChR(uint32_t packed) { return packed & 0xFFFFu; }
+
+const char* sourceKindToString(SourceKind k) {
+    switch (k) {
+    case SourceKind::CaptureDevice: return "capture";
+    case SourceKind::SystemAudio: return "system";
+    default: return "app";
+    }
+}
+
+SourceKind sourceKindFromString(const std::string& s) {
+    if (s == "capture") return SourceKind::CaptureDevice;
+    if (s == "system") return SourceKind::SystemAudio;
+    return SourceKind::App;
+}
+
 Json routeConfigToJson(const RouteConfig& r) {
     Json j = Json::object();
     j["id"] = r.id;
-    j["sourceKind"] = r.sourceKind == SourceKind::App ? "app" : "capture";
+    j["sourceKind"] = sourceKindToString(r.sourceKind);
     j["sourcePid"] = r.sourcePid;
     j["sourceExe"] = r.sourceExe;
+    j["sourceIdentityKey"] = r.sourceIdentityKey;
     j["sourceName"] = r.sourceName;
     j["sourceEndpointId"] = r.sourceEndpointId;
     j["destEndpointId"] = r.destEndpointId;
@@ -234,17 +177,23 @@ Json routeConfigToJson(const RouteConfig& r) {
     j["swapLR"] = r.swapLR;
     j["mono"] = r.mono;
     j["enabled"] = r.enabled;
+    j["srcChL"] = r.srcChL;
+    j["srcChR"] = r.srcChR;
+    j["inputMode"] = (r.inputMode == InputChannelMode::MonoLeft) ? "mono_l"
+        : (r.inputMode == InputChannelMode::MonoRight) ? "mono_r" : "stereo";
     j["destChL"] = r.destChL;
     j["destChR"] = r.destChR;
+    j["autoMutedForSafety"] = r.autoMutedForSafety;
     return j;
 }
 
 RouteConfig routeConfigFromJson(const Json& j) {
     RouteConfig r;
     if (const auto* v = j.find("id")) r.id = v->asString();
-    if (const auto* v = j.find("sourceKind")) r.sourceKind = (v->asString() == "capture") ? SourceKind::CaptureDevice : SourceKind::App;
+    if (const auto* v = j.find("sourceKind")) r.sourceKind = sourceKindFromString(v->asString());
     if (const auto* v = j.find("sourcePid")) r.sourcePid = static_cast<DWORD>(v->asUint());
     if (const auto* v = j.find("sourceExe")) r.sourceExe = v->asWide();
+    if (const auto* v = j.find("sourceIdentityKey")) r.sourceIdentityKey = v->asWide();
     if (const auto* v = j.find("sourceName")) r.sourceName = v->asWide();
     if (const auto* v = j.find("sourceEndpointId")) r.sourceEndpointId = v->asWide();
     if (const auto* v = j.find("destEndpointId")) r.destEndpointId = v->asWide();
@@ -255,16 +204,27 @@ RouteConfig routeConfigFromJson(const Json& j) {
     if (const auto* v = j.find("swapLR")) r.swapLR = v->asBool();
     if (const auto* v = j.find("mono")) r.mono = v->asBool();
     if (const auto* v = j.find("enabled")) r.enabled = v->asBool(true);
+    if (const auto* v = j.find("srcChL")) r.srcChL = v->asUint(0);
+    if (const auto* v = j.find("srcChR")) r.srcChR = v->asUint(1);
+    if (const auto* v = j.find("inputMode")) {
+        const auto m = v->asString();
+        if (m == "mono_l") r.inputMode = InputChannelMode::MonoLeft;
+        else if (m == "mono_r") r.inputMode = InputChannelMode::MonoRight;
+        else r.inputMode = InputChannelMode::StereoPair;
+    }
     if (const auto* v = j.find("destChL")) r.destChL = v->asUint(0);
     if (const auto* v = j.find("destChR")) r.destChR = v->asUint(1);
+    if (const auto* v = j.find("autoMutedForSafety")) r.autoMutedForSafety = v->asBool(false);
     return r;
 }
 
 } // namespace
 
+// Per-connection audio feed (strictly owned by 1 SourceNode producer + 1 DestNode consumer)
 struct RoutingEngine::RouteFeed {
     std::string routeId;
     StereoRing ring;
+    AdaptiveResampler resampler;
     AtomicMeter inputMeter;
     AtomicMeter outputMeter;
 
@@ -274,39 +234,38 @@ struct RoutingEngine::RouteFeed {
     std::atomic<bool> swapLR{false};
     std::atomic<bool> mono{false};
     std::atomic<bool> enabled{true};
-    std::atomic<unsigned> destChL{0};
-    std::atomic<unsigned> destChR{1};
+    std::atomic<bool> retiring{false};
+    std::atomic<bool> retiredFadeDone{false};
 
+    // Atomic packed channel selections (zero partial-pair torn reads on same-dest remaps)
+    std::atomic<uint32_t> packedSrcCh{packChannels(0, 1)};
+    std::atomic<int> inputMode{static_cast<int>(InputChannelMode::StereoPair)};
+    std::atomic<uint32_t> packedDestCh{packChannels(0, 1)};
+
+    // Telemetry updated by audio threads
     std::atomic<bool> clipped{false};
+    std::atomic<bool> channelUnavailable{false};
+    std::atomic<bool> sourceStarved{false};
+    std::atomic<bool> signalPresent{false};
     std::atomic<unsigned> underruns{0};
     std::atomic<unsigned> overruns{0};
+    std::atomic<unsigned> hardResets{0};
     std::atomic<unsigned> discontinuities{0};
+    std::atomic<unsigned> srcStreamRate{engineSampleRate};
+    std::atomic<unsigned> measuredFillFrames{0};
+    std::atomic<float> driftPpm{0.0f};
 
-    // Audio-thread local gain ramp state (touched only by DestNode render thread)
-    float currentLinearGain = 0.0f;
+    // DestNode audio-thread local smoothing state (NEVER touched outside single DestNode thread)
+    float smoothedFaderLinear = 1.0f;
+    float currentGateGain = 0.0f;
+    unsigned configuredSrcRate = 0;
+    unsigned configuredDstRate = 0;
+};
 
-    // Live status from source & dest nodes
-    std::atomic<int> sourceState{static_cast<int>(RouteState::Idle)};
-    std::atomic<int> destState{static_cast<int>(RouteState::Idle)};
-    std::atomic<unsigned> sampleRate{engineSampleRate};
-    std::atomic<unsigned> bufferFrames{0};
-    std::atomic<float> latencyMs{0.0f};
-
-    std::mutex reasonMutex;
-    std::wstring sourceReason;
-    std::wstring destReason;
-
-    void setSourceStatus(RouteState s, std::wstring reason = {}) {
-        sourceState.store(static_cast<int>(s), std::memory_order_release);
-        std::lock_guard lock(reasonMutex);
-        sourceReason = std::move(reason);
-    }
-
-    void setDestStatus(RouteState s, std::wstring reason = {}) {
-        destState.store(static_cast<int>(s), std::memory_order_release);
-        std::lock_guard lock(reasonMutex);
-        destReason = std::move(reason);
-    }
+// Immutable control-owned snapshot published lock-free via atomic raw pointer
+struct RoutingEngine::FeedList {
+    uint64_t generation = 0;
+    std::vector<std::shared_ptr<RouteFeed>> feeds;
 };
 
 struct RoutingEngine::SourceNode {
@@ -318,41 +277,93 @@ struct RoutingEngine::SourceNode {
 
     Handle stopEvent = makeEvent(true);
     std::atomic<bool> exited{false};
-    std::atomic<bool> invalidated{false};
+    std::atomic<bool> permanentError{false};
+    std::atomic<uint64_t> lastDeviceEventGen{0};
+    const std::atomic<uint64_t>& globalDeviceEventGen;
 
-    std::mutex feedsMutex;
-    std::vector<std::shared_ptr<RouteFeed>> feeds;
+    // Node-owned health (eliminates stale "Idle/Paused" when adding feeds to running node)
+    std::atomic<int> nodeState{static_cast<int>(RouteState::Idle)};
+    std::atomic<unsigned> streamRate{engineSampleRate};
+    std::atomic<unsigned> streamChannels{2};
+    std::atomic<bool> mmcssActive{false};
+    std::mutex reasonMutex;
+    std::wstring nodeReason;
+
+    // Lock-free epoch-reclaimed FeedList publication
+    std::atomic<const FeedList*> activeList{nullptr};
+    std::atomic<uint64_t> ackedGen{0};
+    std::unique_ptr<FeedList> currentOwned;
+    struct RetiredList { uint64_t retiredAtGen; std::unique_ptr<FeedList> list; };
+    std::deque<RetiredList> retiredLists;
+    uint64_t nextGen = 1;
+
     std::thread worker;
 
-    SourceNode(std::string key, SourceKind kind, DWORD pid, std::wstring captureEndpointId, HANDLE wakeControl)
+    SourceNode(std::string key, SourceKind kind, DWORD pid, std::wstring captureEndpointId,
+        HANDLE wakeControl, const std::atomic<uint64_t>& globalDevGen,
+        std::vector<std::shared_ptr<RouteFeed>> initialFeeds)
         : key(std::move(key)), kind(kind), pid(pid), captureEndpointId(std::move(captureEndpointId)),
-          wakeControl(wakeControl) {
+          wakeControl(wakeControl), globalDeviceEventGen(globalDevGen) {
+        publishFeeds(std::move(initialFeeds));
         worker = std::thread([this] { run(); });
     }
 
     ~SourceNode() {
         SetEvent(stopEvent.get());
         if (worker.joinable()) worker.join();
+        activeList.store(nullptr, std::memory_order_release);
+        retiredLists.clear();
+        currentOwned.reset();
     }
 
-    void setFeeds(std::vector<std::shared_ptr<RouteFeed>> next) {
-        std::lock_guard lock(feedsMutex);
-        feeds = std::move(next);
+    // Control-thread ONLY
+    void publishFeeds(std::vector<std::shared_ptr<RouteFeed>> next) {
+        auto fresh = std::make_unique<FeedList>();
+        fresh->generation = nextGen++;
+        fresh->feeds = std::move(next);
+        const uint64_t newGen = fresh->generation;
+        const FeedList* raw = fresh.get();
+        activeList.store(raw, std::memory_order_release);
+        if (currentOwned) {
+            retiredLists.push_back({newGen, std::move(currentOwned)});
+        }
+        currentOwned = std::move(fresh);
+        reclaimRetired();
+    }
+
+    void reclaimRetired() {
+        const uint64_t ack = ackedGen.load(std::memory_order_acquire);
+        while (!retiredLists.empty() && ack >= retiredLists.front().retiredAtGen) {
+            retiredLists.pop_front();
+        }
+    }
+
+    void setNodeStatus(RouteState s, std::wstring reason) {
+        nodeState.store(static_cast<int>(s), std::memory_order_release);
+        std::lock_guard lock(reasonMutex);
+        nodeReason = std::move(reason);
+    }
+
+    std::wstring getNodeReason() {
+        std::lock_guard lock(reasonMutex);
+        return nodeReason;
     }
 
 private:
-    std::vector<std::shared_ptr<RouteFeed>> snapshotFeeds() {
-        std::lock_guard lock(feedsMutex);
-        return feeds;
-    }
+    // Audio-thread: zero locks, zero heap allocations
+    void pushStereoToAll(const StereoFrame* frames, std::size_t count, bool discontinuity, unsigned rate) {
+        const FeedList* list = activeList.load(std::memory_order_acquire);
+        if (!list) return;
+        const uint64_t gen = list->generation;
+        if (list->feeds.empty()) {
+            ackedGen.store(gen, std::memory_order_release);
+            return;
+        }
 
-    void pushToAll(const Stereo* frames, UINT32 count, bool discontinuity) {
-        auto list = snapshotFeeds();
-        if (list.empty()) return;
         float pL = 0.0f, pR = 0.0f;
         double sumSqL = 0.0, sumSqR = 0.0;
         if (frames && count > 0) {
-            for (UINT32 i = 0; i < count; ++i) {
+            for (std::size_t i = 0; i < count; ++i) {
                 const float l = frames[i].left;
                 const float r = frames[i].right;
                 pL = std::max(pL, std::abs(l));
@@ -364,145 +375,262 @@ private:
         const float rmsL = count > 0 ? static_cast<float>(std::sqrt(sumSqL / count)) : 0.0f;
         const float rmsR = count > 0 ? static_cast<float>(std::sqrt(sumSqR / count)) : 0.0f;
 
-        for (const auto& f : list) {
-            if (!f->enabled.load(std::memory_order_relaxed)) continue;
-            if (discontinuity) ++f->discontinuities;
+        for (const auto& f : list->feeds) {
+            if (!f->enabled.load(std::memory_order_relaxed) || f->retiring.load(std::memory_order_relaxed)) continue;
+            f->srcStreamRate.store(rate, std::memory_order_relaxed);
+            if (discontinuity) f->discontinuities.fetch_add(1, std::memory_order_relaxed);
             f->ring.push(frames, count, f->overruns);
             f->inputMeter.report(pL, pR, rmsL, rmsR);
         }
+        ackedGen.store(gen, std::memory_order_release);
     }
 
-    void setAllStatus(RouteState s, const std::wstring& reason) {
-        for (const auto& f : snapshotFeeds()) f->setSourceStatus(s, reason);
+    // Audio-thread for multichannel hardware capture: per-feed channel selection without allocations
+    void pushInterleavedToAll(const float* data, std::size_t count, unsigned devChannels,
+        bool silent, bool discontinuity, unsigned rate, std::vector<StereoFrame>& scratch) {
+        const FeedList* list = activeList.load(std::memory_order_acquire);
+        if (!list) return;
+        const uint64_t gen = list->generation;
+        const std::size_t safeCount = std::min(count, scratch.size());
+        const unsigned ch = std::max(1u, devChannels);
+
+        for (const auto& f : list->feeds) {
+            if (!f->enabled.load(std::memory_order_relaxed) || f->retiring.load(std::memory_order_relaxed)) continue;
+            f->srcStreamRate.store(rate, std::memory_order_relaxed);
+            if (discontinuity) f->discontinuities.fetch_add(1, std::memory_order_relaxed);
+
+            if (silent || !data || safeCount == 0) {
+                f->ring.push(nullptr, safeCount, f->overruns);
+                f->inputMeter.report(0.0f, 0.0f, 0.0f, 0.0f);
+                continue;
+            }
+
+            const uint32_t packed = f->packedSrcCh.load(std::memory_order_relaxed);
+            const unsigned sL = std::min(unpackChL(packed), ch - 1);
+            const unsigned sR = std::min(unpackChR(packed), ch - 1);
+            const auto mode = static_cast<InputChannelMode>(f->inputMode.load(std::memory_order_relaxed));
+
+            float pL = 0.0f, pR = 0.0f;
+            double sqL = 0.0, sqR = 0.0;
+            for (std::size_t i = 0; i < safeCount; ++i) {
+                const float* frame = data + i * ch;
+                float l = 0.0f, r = 0.0f;
+                if (ch == 1 || mode == InputChannelMode::MonoLeft) {
+                    l = r = frame[sL];
+                } else if (mode == InputChannelMode::MonoRight) {
+                    l = r = frame[sR];
+                } else {
+                    l = frame[sL];
+                    r = frame[sR];
+                }
+                scratch[i] = {l, r};
+                pL = std::max(pL, std::abs(l));
+                pR = std::max(pR, std::abs(r));
+                sqL += static_cast<double>(l) * l;
+                sqR += static_cast<double>(r) * r;
+            }
+            f->ring.push(scratch.data(), safeCount, f->overruns);
+            f->inputMeter.report(pL, pR,
+                static_cast<float>(std::sqrt(sqL / safeCount)),
+                static_cast<float>(std::sqrt(sqR / safeCount)));
+        }
+        ackedGen.store(gen, std::memory_order_release);
     }
 
     void run() {
         try {
             const Apartment apartment;
             const MmcssGuard mmcss(L"Pro Audio");
-            if (kind == SourceKind::App) runAppLoopback();
+            mmcssActive.store(mmcss.active(), std::memory_order_relaxed);
+            if (kind == SourceKind::App) runLoopback(false);
+            else if (kind == SourceKind::SystemAudio) runLoopback(true);
             else runCaptureDevice();
         } catch (const AudioError& e) {
-            setAllStatus(RouteState::Error, describe(e));
+            permanentError.store(true, std::memory_order_release);
+            setNodeStatus(RouteState::Error, friendlyAudioError(e.code, e.action));
         } catch (...) {
-            setAllStatus(RouteState::Error, L"Unexpected capture worker error");
+            permanentError.store(true, std::memory_order_release);
+            setNodeStatus(RouteState::Error, L"Unexpected capture worker error.");
         }
     }
 
-    void runAppLoopback() {
-        if (pid == 0 || includesRouterProcess(pid)) {
-            setAllStatus(RouteState::Error, L"Cannot route Patch Ribbon's own process tree");
-            return;
-        }
-        Handle process(OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid));
-        if (!process) {
-            exited.store(true, std::memory_order_release);
-            setAllStatus(RouteState::WaitingForApp, L"Source app is not running. Waiting for relaunch.");
-            if (wakeControl) SetEvent(wakeControl);
-            return;
-        }
-
-        const auto captureClient = activateProcessCapture(pid, stopEvent.get());
-        if (!captureClient) return;
-        if (WaitForSingleObject(process.get(), 0) == WAIT_OBJECT_0) {
-            exited.store(true, std::memory_order_release);
-            setAllStatus(RouteState::WaitingForApp, L"Source app exited. Waiting for relaunch.");
-            if (wakeControl) SetEvent(wakeControl);
-            return;
-        }
-
-        const auto capEvent = makeEvent();
-        bool useFloat = true;
-        WAVEFORMATEX floatFmt = floatStereoFormat(engineSampleRate);
-        HRESULT hr = captureClient->Initialize(AUDCLNT_SHAREMODE_SHARED,
-            AUDCLNT_STREAMFLAGS_LOOPBACK | AUDCLNT_STREAMFLAGS_EVENTCALLBACK, 0, 0, &floatFmt, nullptr);
-        if (FAILED(hr)) {
-            useFloat = false;
-            constexpr WORD bytesPerFrame = 2 * sizeof(std::int16_t);
-            WAVEFORMATEX pcmFmt{WAVE_FORMAT_PCM, 2, engineSampleRate,
-                engineSampleRate * bytesPerFrame, bytesPerFrame, 16, 0};
-            check(captureClient->Initialize(AUDCLNT_SHAREMODE_SHARED,
-                AUDCLNT_STREAMFLAGS_LOOPBACK | AUDCLNT_STREAMFLAGS_EVENTCALLBACK, 0, 0, &pcmFmt, nullptr),
-                L"Initialize selected app capture");
-        }
-        check(captureClient->SetEventHandle(capEvent.get()), L"Set app capture event");
-        ComPtr<IAudioCaptureClient> capture;
-        check(captureClient->GetService(IID_PPV_ARGS(&capture)), L"Get app capture buffer service");
-        check(captureClient->Start(), L"Start selected app capture");
-        setAllStatus(RouteState::Running, L"Capturing app audio");
-
-        std::vector<Stereo> scratch;
-        scratch.reserve(2048);
-        const HANDLE events[] = {stopEvent.get(), process.get(), capEvent.get()};
-        for (;;) {
-            const DWORD wait = WaitForMultipleObjects(ARRAYSIZE(events), events, FALSE, 100);
-            if (wait == WAIT_OBJECT_0) {
-                captureClient->Stop();
+    void runLoopback(bool wholeSystem) {
+        Handle process;
+        if (!wholeSystem) {
+            if (pid == 0 || includesRouterProcess(pid)) {
+                permanentError.store(true, std::memory_order_release);
+                setNodeStatus(RouteState::Error, L"Cannot route Patch Ribbon's own process tree.");
                 return;
             }
-            if (wait == WAIT_OBJECT_0 + 1) {
-                captureClient->Stop();
+            process = Handle(OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid));
+            if (!process) {
                 exited.store(true, std::memory_order_release);
-                setAllStatus(RouteState::WaitingForApp, L"Source app exited. Waiting for relaunch.");
+                setNodeStatus(RouteState::WaitingForApp, L"Source app is not running — waiting for relaunch.");
                 if (wakeControl) SetEvent(wakeControl);
                 return;
             }
-            if (wait == WAIT_FAILED) check(HRESULT_FROM_WIN32(GetLastError()), L"Wait for app capture");
+        }
+
+        DWORD backoffMs = 500;
+        std::vector<StereoFrame> scratch(8192);
+
+        for (;;) {
+            if (WaitForSingleObject(stopEvent.get(), 0) == WAIT_OBJECT_0) return;
+            if (process && WaitForSingleObject(process.get(), 0) == WAIT_OBJECT_0) {
+                exited.store(true, std::memory_order_release);
+                setNodeStatus(RouteState::WaitingForApp, L"Source app exited — waiting for relaunch.");
+                if (wakeControl) SetEvent(wakeControl);
+                return;
+            }
+
+            try {
+                const auto captureClient = wholeSystem
+                    ? activateSystemLoopbackCapture(stopEvent.get())
+                    : activateProcessCapture(pid, stopEvent.get());
+                if (!captureClient) return;
+
+                const auto capEvent = makeEvent();
+                bool useFloat = true;
+                WAVEFORMATEX floatFmt = floatStereoFormat(engineSampleRate);
+                HRESULT hr = captureClient->Initialize(AUDCLNT_SHAREMODE_SHARED,
+                    AUDCLNT_STREAMFLAGS_LOOPBACK | AUDCLNT_STREAMFLAGS_EVENTCALLBACK, 0, 0, &floatFmt, nullptr);
+                if (FAILED(hr)) {
+                    // Fresh activation for PCM fallback (WASAPI forbids re-Initialize on failed client)
+                    const auto pcmClient = wholeSystem
+                        ? activateSystemLoopbackCapture(stopEvent.get())
+                        : activateProcessCapture(pid, stopEvent.get());
+                    if (!pcmClient) return;
+                    useFloat = false;
+                    constexpr WORD bytesPerFrame = 2 * sizeof(std::int16_t);
+                    WAVEFORMATEX pcmFmt{WAVE_FORMAT_PCM, 2, engineSampleRate,
+                        engineSampleRate * bytesPerFrame, bytesPerFrame, 16, 0};
+                    check(pcmClient->Initialize(AUDCLNT_SHAREMODE_SHARED,
+                        AUDCLNT_STREAMFLAGS_LOOPBACK | AUDCLNT_STREAMFLAGS_EVENTCALLBACK, 0, 0, &pcmFmt, nullptr),
+                        L"Initialize app capture");
+                    check(pcmClient->SetEventHandle(capEvent.get()), L"Set capture event");
+                    ComPtr<IAudioCaptureClient> capture;
+                    check(pcmClient->GetService(IID_PPV_ARGS(&capture)), L"Get capture service");
+                    check(pcmClient->Start(), L"Start app capture");
+                    streamRate.store(engineSampleRate, std::memory_order_relaxed);
+                    backoffMs = 500;
+                    setNodeStatus(RouteState::Running, wholeSystem ? L"Capturing system audio" : L"Capturing app audio");
+                    if (pumpLoopback(pcmClient.Get(), capture.Get(), capEvent.get(), process.get(), false, scratch)) return;
+                } else {
+                    check(captureClient->SetEventHandle(capEvent.get()), L"Set capture event");
+                    ComPtr<IAudioCaptureClient> capture;
+                    check(captureClient->GetService(IID_PPV_ARGS(&capture)), L"Get capture service");
+                    check(captureClient->Start(), L"Start app capture");
+                    streamRate.store(engineSampleRate, std::memory_order_relaxed);
+                    backoffMs = 500;
+                    setNodeStatus(RouteState::Running, wholeSystem ? L"Capturing system audio" : L"Capturing app audio");
+                    if (pumpLoopback(captureClient.Get(), capture.Get(), capEvent.get(), process.get(), true, scratch)) return;
+                }
+            } catch (const AudioError& e) {
+                if (!isRetryableAudioError(e.code)) {
+                    permanentError.store(true, std::memory_order_release);
+                    setNodeStatus(RouteState::Error, friendlyAudioError(e.code, e.action));
+                    return;
+                }
+                setNodeStatus(RouteState::Retrying, friendlyAudioError(e.code, e.action));
+                const DWORD w = WaitForSingleObject(stopEvent.get(), backoffMs);
+                if (w == WAIT_OBJECT_0) return;
+                backoffMs = std::min<DWORD>(5000, backoffMs * 2);
+            }
+        }
+    }
+
+    // Returns true if worker should exit cleanly, false if it should retry
+    bool pumpLoopback(IAudioClient* client, IAudioCaptureClient* capture, HANDLE capEvent,
+        HANDLE process, bool isFloat, std::vector<StereoFrame>& scratch) {
+        std::vector<HANDLE> waitHandles;
+        waitHandles.push_back(stopEvent.get());
+        waitHandles.push_back(capEvent);
+        if (process) waitHandles.push_back(process);
+
+        for (;;) {
+            const DWORD wait = WaitForMultipleObjects(static_cast<DWORD>(waitHandles.size()),
+                waitHandles.data(), FALSE, 100);
+            if (wait == WAIT_OBJECT_0) {
+                client->Stop();
+                return true;
+            }
+            if (process && wait == WAIT_OBJECT_0 + 2) {
+                client->Stop();
+                exited.store(true, std::memory_order_release);
+                setNodeStatus(RouteState::WaitingForApp, L"Source app exited — waiting for relaunch.");
+                if (wakeControl) SetEvent(wakeControl);
+                return true;
+            }
+            if (wait == WAIT_FAILED) check(HRESULT_FROM_WIN32(GetLastError()), L"Wait for loopback capture");
+
+            // Acknowledge any updated FeedList even during silence
+            if (const FeedList* l = activeList.load(std::memory_order_acquire)) {
+                ackedGen.store(l->generation, std::memory_order_release);
+            }
 
             for (unsigned pkt = 0; pkt < 32; ++pkt) {
                 UINT32 frames = 0;
-                check(capture->GetNextPacketSize(&frames), L"Read app packet size");
+                check(capture->GetNextPacketSize(&frames), L"Read capture packet size");
                 if (!frames) break;
                 BYTE* data = nullptr;
                 DWORD flags = 0;
-                check(capture->GetBuffer(&data, &frames, &flags, nullptr, nullptr), L"Read app samples");
+                check(capture->GetBuffer(&data, &frames, &flags, nullptr, nullptr), L"Read capture samples");
                 const bool disc = (flags & AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY) != 0;
                 if (flags & AUDCLNT_BUFFERFLAGS_SILENT) {
-                    pushToAll(nullptr, frames, disc);
-                } else if (useFloat) {
-                    pushToAll(reinterpret_cast<const Stereo*>(data), frames, disc);
+                    pushStereoToAll(nullptr, frames, disc, engineSampleRate);
+                } else if (isFloat) {
+                    pushStereoToAll(reinterpret_cast<const StereoFrame*>(data), frames, disc, engineSampleRate);
                 } else {
-                    scratch.resize(frames);
+                    const std::size_t n = std::min<std::size_t>(frames, scratch.size());
                     const auto* pcm = reinterpret_cast<const std::int16_t*>(data);
-                    for (UINT32 i = 0; i < frames; ++i) {
+                    for (std::size_t i = 0; i < n; ++i) {
                         scratch[i] = {pcm[i * 2] / 32768.0f, pcm[i * 2 + 1] / 32768.0f};
                     }
-                    pushToAll(scratch.data(), frames, disc);
+                    pushStereoToAll(scratch.data(), n, disc, engineSampleRate);
                 }
-                check(capture->ReleaseBuffer(frames), L"Release app packet");
+                check(capture->ReleaseBuffer(frames), L"Release capture packet");
             }
         }
     }
 
     void runCaptureDevice() {
         auto enumerator = makeEnumerator();
-        std::vector<Stereo> scratch;
-        scratch.reserve(2048);
-        bool waiting = false;
+        std::vector<StereoFrame> scratch;
+        DWORD backoffMs = 400;
 
-        while (WaitForSingleObject(stopEvent.get(), waiting ? 300 : 0) == WAIT_TIMEOUT) {
-            invalidated.store(false, std::memory_order_relaxed);
+        while (WaitForSingleObject(stopEvent.get(), 0) == WAIT_TIMEOUT) {
             try {
                 if (!isEndpointActive(enumerator.Get(), captureEndpointId)) {
-                    if (!waiting) setAllStatus(RouteState::WaitingForOutput, L"Input device unavailable. Waiting to reconnect.");
-                    waiting = true;
+                    setNodeStatus(RouteState::WaitingForOutput, L"Input device offline — waiting to reconnect.");
+                    if (WaitForSingleObject(stopEvent.get(), 400) == WAIT_OBJECT_0) return;
                     continue;
                 }
                 auto device = openEndpoint(enumerator.Get(), captureEndpointId);
                 CaptureDevice cap(device.Get(), engineSampleRate);
+                scratch.resize(std::max<std::size_t>(4096, static_cast<std::size_t>(cap.bufferFrames) * 2));
+                streamRate.store(cap.rate, std::memory_order_relaxed);
+                streamChannels.store(cap.channels, std::memory_order_relaxed);
                 cap.start();
-                waiting = false;
-                setAllStatus(RouteState::Running, L"Capturing hardware input");
+                backoffMs = 400;
+                lastDeviceEventGen.store(globalDeviceEventGen.load(std::memory_order_acquire), std::memory_order_relaxed);
+                setNodeStatus(RouteState::Running, L"Capturing hardware input");
 
                 const HANDLE events[] = {stopEvent.get(), cap.event.get()};
                 for (;;) {
                     const DWORD wait = WaitForMultipleObjects(ARRAYSIZE(events), events, FALSE, 100);
                     if (wait == WAIT_OBJECT_0) return;
                     if (wait == WAIT_FAILED) check(HRESULT_FROM_WIN32(GetLastError()), L"Wait for capture device");
-                    if (invalidated.load(std::memory_order_acquire)) {
-                        if (!isEndpointActive(enumerator.Get(), captureEndpointId)) break;
-                        invalidated.store(false, std::memory_order_relaxed);
+
+                    if (const FeedList* l = activeList.load(std::memory_order_acquire)) {
+                        ackedGen.store(l->generation, std::memory_order_release);
                     }
+
+                    const uint64_t curDevGen = globalDeviceEventGen.load(std::memory_order_acquire);
+                    if (curDevGen != lastDeviceEventGen.load(std::memory_order_relaxed)) {
+                        lastDeviceEventGen.store(curDevGen, std::memory_order_relaxed);
+                        if (!isEndpointActive(enumerator.Get(), captureEndpointId)) break;
+                    }
+
                     for (unsigned pkt = 0; pkt < 32; ++pkt) {
                         UINT32 frames = 0;
                         check(cap.capture->GetNextPacketSize(&frames), L"Read capture packet size");
@@ -511,31 +639,23 @@ private:
                         DWORD flags = 0;
                         check(cap.capture->GetBuffer(&data, &frames, &flags, nullptr, nullptr), L"Read capture samples");
                         const bool disc = (flags & AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY) != 0;
-                        if (flags & AUDCLNT_BUFFERFLAGS_SILENT) {
-                            pushToAll(nullptr, frames, disc);
-                        } else {
-                            scratch.resize(frames);
-                            const auto* fdata = reinterpret_cast<const float*>(data);
-                            const unsigned ch = std::max(1u, cap.channels);
-                            if (ch == 1) {
-                                for (UINT32 i = 0; i < frames; ++i) scratch[i] = {fdata[i], fdata[i]};
-                            } else {
-                                for (UINT32 i = 0; i < frames; ++i) scratch[i] = {fdata[i * ch], fdata[i * ch + 1]};
-                            }
-                            pushToAll(scratch.data(), frames, disc);
-                        }
+                        const bool silent = (flags & AUDCLNT_BUFFERFLAGS_SILENT) != 0;
+                        pushInterleavedToAll(reinterpret_cast<const float*>(data), frames, cap.channels,
+                            silent, disc, cap.rate, scratch);
                         check(cap.capture->ReleaseBuffer(frames), L"Release capture packet");
                     }
                 }
-                setAllStatus(RouteState::WaitingForOutput, L"Input device disconnected. Waiting to reconnect.");
-                waiting = true;
+                setNodeStatus(RouteState::WaitingForOutput, L"Input device disconnected — waiting to reconnect.");
             } catch (const AudioError& e) {
-                if (!endpointLost(e.code)) {
-                    setAllStatus(RouteState::Error, describe(e));
+                if (!isRetryableAudioError(e.code)) {
+                    permanentError.store(true, std::memory_order_release);
+                    setNodeStatus(RouteState::Error, friendlyAudioError(e.code, e.action));
                     return;
                 }
-                if (!waiting) setAllStatus(RouteState::WaitingForOutput, L"Input device unavailable. Waiting to reconnect.");
-                waiting = true;
+                setNodeStatus(endpointLost(e.code) ? RouteState::WaitingForOutput : RouteState::Retrying,
+                    friendlyAudioError(e.code, e.action));
+                if (WaitForSingleObject(stopEvent.get(), backoffMs) == WAIT_OBJECT_0) return;
+                backoffMs = std::min<DWORD>(5000, backoffMs * 2);
             }
         }
     }
@@ -545,126 +665,227 @@ struct RoutingEngine::DestNode {
     std::wstring endpointId;
     std::wstring endpointName;
     const std::atomic<bool>& panicMute;
-    const std::atomic<bool>& anySolo;
+    const std::atomic<uint64_t>& globalDeviceEventGen;
 
     Handle stopEvent = makeEvent(true);
-    std::atomic<bool> invalidated{false};
+    std::atomic<bool> anySolo{false};
+    std::atomic<bool> busClipped{false};
+    std::atomic<bool> permanentError{false};
+    std::atomic<uint64_t> lastDeviceEventGen{0};
+
+    // Node-owned health & negotiated stream metrics
+    std::atomic<int> nodeState{static_cast<int>(RouteState::Idle)};
+    std::atomic<unsigned> streamRate{engineSampleRate};
+    std::atomic<unsigned> streamChannels{2};
+    std::atomic<unsigned> bufferFrames{0};
+    std::atomic<float> streamLatencyMs{0.0f};
+    std::atomic<bool> mmcssActive{false};
+    std::mutex reasonMutex;
+    std::wstring nodeReason;
+
     AtomicMeter masterMeter;
 
-    std::mutex feedsMutex;
-    std::vector<std::shared_ptr<RouteFeed>> feeds;
+    // Lock-free epoch-reclaimed FeedList publication
+    std::atomic<const FeedList*> activeList{nullptr};
+    std::atomic<uint64_t> ackedGen{0};
+    std::unique_ptr<FeedList> currentOwned;
+    struct RetiredList { uint64_t retiredAtGen; std::unique_ptr<FeedList> list; };
+    std::deque<RetiredList> retiredLists;
+    uint64_t nextGen = 1;
+
     std::thread worker;
 
-    DestNode(std::wstring id, std::wstring name, const std::atomic<bool>& panicMute, const std::atomic<bool>& anySolo)
-        : endpointId(std::move(id)), endpointName(std::move(name)), panicMute(panicMute), anySolo(anySolo) {
+    DestNode(std::wstring id, std::wstring name, const std::atomic<bool>& panicMute,
+        const std::atomic<uint64_t>& globalDevGen, std::vector<std::shared_ptr<RouteFeed>> initialFeeds)
+        : endpointId(std::move(id)), endpointName(std::move(name)), panicMute(panicMute),
+          globalDeviceEventGen(globalDevGen) {
+        publishFeeds(std::move(initialFeeds));
         worker = std::thread([this] { run(); });
     }
 
     ~DestNode() {
         SetEvent(stopEvent.get());
         if (worker.joinable()) worker.join();
+        activeList.store(nullptr, std::memory_order_release);
+        retiredLists.clear();
+        currentOwned.reset();
     }
 
-    void setFeeds(std::vector<std::shared_ptr<RouteFeed>> next) {
-        std::lock_guard lock(feedsMutex);
-        feeds = std::move(next);
+    // Control-thread ONLY
+    void publishFeeds(std::vector<std::shared_ptr<RouteFeed>> next) {
+        bool solo = false;
+        for (const auto& f : next) {
+            if (f->enabled.load(std::memory_order_relaxed) && !f->retiring.load(std::memory_order_relaxed) &&
+                f->solo.load(std::memory_order_relaxed)) {
+                solo = true;
+                break;
+            }
+        }
+        anySolo.store(solo, std::memory_order_release);
+
+        auto fresh = std::make_unique<FeedList>();
+        fresh->generation = nextGen++;
+        fresh->feeds = std::move(next);
+        const uint64_t newGen = fresh->generation;
+        const FeedList* raw = fresh.get();
+        activeList.store(raw, std::memory_order_release);
+        if (currentOwned) {
+            retiredLists.push_back({newGen, std::move(currentOwned)});
+        }
+        currentOwned = std::move(fresh);
+        reclaimRetired();
     }
 
-private:
-    std::vector<std::shared_ptr<RouteFeed>> snapshotFeeds() {
-        std::lock_guard lock(feedsMutex);
-        return feeds;
-    }
-
-    void setAllStatus(RouteState s, const std::wstring& reason, unsigned sr = engineSampleRate, unsigned buf = 0) {
-        const float lat = sr > 0 ? static_cast<float>(buf + kTargetPrefill) * 1000.0f / static_cast<float>(sr) : 0.0f;
-        for (const auto& f : snapshotFeeds()) {
-            f->sampleRate.store(sr, std::memory_order_relaxed);
-            f->bufferFrames.store(buf, std::memory_order_relaxed);
-            f->latencyMs.store(lat, std::memory_order_relaxed);
-            f->setDestStatus(s, reason);
+    void reclaimRetired() {
+        const uint64_t ack = ackedGen.load(std::memory_order_acquire);
+        while (!retiredLists.empty() && ack >= retiredLists.front().retiredAtGen) {
+            retiredLists.pop_front();
         }
     }
 
+    void setNodeStatus(RouteState s, std::wstring reason) {
+        nodeState.store(static_cast<int>(s), std::memory_order_release);
+        std::lock_guard lock(reasonMutex);
+        nodeReason = std::move(reason);
+    }
+
+    std::wstring getNodeReason() {
+        std::lock_guard lock(reasonMutex);
+        return nodeReason;
+    }
+
+private:
     void run() {
         try {
             const Apartment apartment;
             const MmcssGuard mmcss(L"Pro Audio");
+            mmcssActive.store(mmcss.active(), std::memory_order_relaxed);
             auto enumerator = makeEnumerator();
-            std::vector<Stereo> routeScratch;
+            std::vector<StereoFrame> routeScratch;
             std::vector<float> mixScratch;
-            routeScratch.reserve(4096);
-            mixScratch.reserve(8192);
-            bool waiting = false;
+            DWORD backoffMs = 400;
 
-            while (WaitForSingleObject(stopEvent.get(), waiting ? 300 : 0) == WAIT_TIMEOUT) {
-                invalidated.store(false, std::memory_order_relaxed);
+            while (WaitForSingleObject(stopEvent.get(), 0) == WAIT_TIMEOUT) {
                 try {
                     if (!isEndpointActive(enumerator.Get(), endpointId)) {
-                        if (!waiting) setAllStatus(RouteState::WaitingForOutput, L"Output unavailable. Waiting for " + endpointName + L".");
+                        setNodeStatus(RouteState::WaitingForOutput, L"Output unavailable — waiting for " + endpointName + L".");
                         masterMeter.clear();
-                        waiting = true;
+                        if (WaitForSingleObject(stopEvent.get(), 400) == WAIT_OBJECT_0) return;
                         continue;
                     }
                     auto device = openEndpoint(enumerator.Get(), endpointId);
                     Renderer renderer(device.Get(), engineSampleRate, lowLatencyRenderDuration, true);
-                    renderer.start();
-                    waiting = false;
-                    setAllStatus(RouteState::Running, L"Routing to " + endpointName, renderer.renderRate, renderer.bufferFrames);
+                    const unsigned outCh = std::max(1u, renderer.renderChannels);
+                    const unsigned outRate = std::max(8000u, renderer.renderRate);
 
-                    const float rampStep = 1.0f / std::max(1.0f, static_cast<float>(renderer.renderRate) * 0.015f);
-                    const unsigned outCh = std::max(2u, renderer.renderChannels);
+                    // Pre-size scratch buffers once at stream open (zero audio-loop allocations)
+                    routeScratch.resize(std::max<std::size_t>(4096, static_cast<std::size_t>(renderer.bufferFrames) * 2));
+                    mixScratch.resize(routeScratch.size() * outCh);
+
+                    streamRate.store(outRate, std::memory_order_relaxed);
+                    streamChannels.store(outCh, std::memory_order_relaxed);
+                    bufferFrames.store(renderer.bufferFrames, std::memory_order_relaxed);
+                    streamLatencyMs.store(static_cast<float>(renderer.streamLatency) / 10000.0f, std::memory_order_relaxed);
+
+                    renderer.start();
+                    backoffMs = 400;
+                    lastDeviceEventGen.store(globalDeviceEventGen.load(std::memory_order_acquire), std::memory_order_relaxed);
+                    setNodeStatus(RouteState::Running, L"Routing to " + endpointName);
+
+                    // 15 ms fixed-time gate ramp & 6 ms one-pole exponential fader smoother
+                    const float gateRampStep = 1.0f / std::max(1.0f, static_cast<float>(outRate) * 0.015f);
+                    const float faderAlpha = 1.0f - std::exp(-1.0f / std::max(1.0f, static_cast<float>(outRate) * 0.006f));
                     const HANDLE events[] = {stopEvent.get(), renderer.event.get()};
 
                     for (;;) {
                         const DWORD wait = WaitForMultipleObjects(ARRAYSIZE(events), events, FALSE, 100);
                         if (wait == WAIT_OBJECT_0) return;
                         if (wait == WAIT_FAILED) check(HRESULT_FROM_WIN32(GetLastError()), L"Wait for output render");
-                        if (invalidated.load(std::memory_order_acquire)) {
-                            if (!isEndpointActive(enumerator.Get(), endpointId)) break;
-                            invalidated.store(false, std::memory_order_relaxed);
-                        }
-                        const UINT32 frames = renderer.available();
-                        if (!frames) continue;
 
-                        auto list = snapshotFeeds();
-                        mixScratch.assign(static_cast<std::size_t>(frames) * outCh, 0.0f);
-                        routeScratch.resize(frames);
+                        const uint64_t curDevGen = globalDeviceEventGen.load(std::memory_order_acquire);
+                        if (curDevGen != lastDeviceEventGen.load(std::memory_order_relaxed)) {
+                            lastDeviceEventGen.store(curDevGen, std::memory_order_relaxed);
+                            if (!isEndpointActive(enumerator.Get(), endpointId)) break;
+                        }
+
+                        const UINT32 frames = renderer.available();
+                        const FeedList* list = activeList.load(std::memory_order_acquire);
+                        if (!frames || !list) {
+                            if (list) ackedGen.store(list->generation, std::memory_order_release);
+                            continue;
+                        }
+
+                        const std::size_t nFrames = std::min<std::size_t>(frames, routeScratch.size());
+                        const std::size_t totalSamples = nFrames * outCh;
+                        std::fill_n(mixScratch.data(), totalSamples, 0.0f);
 
                         const bool globalMute = panicMute.load(std::memory_order_relaxed);
-                        const bool soloActive = anySolo.load(std::memory_order_relaxed);
+                        const bool soloActive = anySolo.load(std::memory_order_acquire);
                         bool anyNonSilent = false;
 
-                        for (const auto& f : list) {
-                            const bool active = f->enabled.load(std::memory_order_relaxed);
-                            const bool hasAudio = active && f->ring.pop(routeScratch.data(), frames, f->underruns);
+                        for (const auto& f : list->feeds) {
+                            const bool retiring = f->retiring.load(std::memory_order_acquire);
+                            const bool active = f->enabled.load(std::memory_order_relaxed) && !retiring;
+
+                            // Configure resampler if stream rate changed
+                            const unsigned sRate = f->srcStreamRate.load(std::memory_order_relaxed);
+                            if (f->configuredSrcRate != sRate || f->configuredDstRate != outRate) {
+                                const std::size_t prefill = std::max<std::size_t>(kDefaultPrefill,
+                                    static_cast<std::size_t>(renderer.bufferFrames) + 256);
+                                f->resampler.configure(sRate, outRate, prefill);
+                                f->configuredSrcRate = sRate;
+                                f->configuredDstRate = outRate;
+                            }
+
+                            const uint32_t packed = f->packedDestCh.load(std::memory_order_relaxed);
+                            const unsigned chL = unpackChL(packed);
+                            const unsigned chR = unpackChR(packed);
+                            const bool chBad = (chL >= outCh || chR >= outCh);
+                            f->channelUnavailable.store(chBad, std::memory_order_relaxed);
+
+                            const auto pullRes = (active || (retiring && f->currentGateGain > 0.0001f))
+                                ? f->resampler.pull(f->ring, routeScratch.data(), nFrames, f->underruns, f->hardResets)
+                                : AdaptiveResampler::PullResult{};
+
+                            f->sourceStarved.store(pullRes.isStarved, std::memory_order_relaxed);
+                            f->measuredFillFrames.store(static_cast<unsigned>(pullRes.measuredFill), std::memory_order_relaxed);
+                            f->driftPpm.store(static_cast<float>(pullRes.currentTrimPpm), std::memory_order_relaxed);
 
                             const bool routeMuted = f->muted.load(std::memory_order_relaxed);
                             const bool routeSolo = f->solo.load(std::memory_order_relaxed);
-                            const float targetGain = (!active || globalMute || routeMuted || (soloActive && !routeSolo))
-                                ? 0.0f
-                                : dbToLinear(f->gainDb.load(std::memory_order_relaxed));
-                            const bool swap = f->swapLR.load(std::memory_order_relaxed);
-                            const bool mono = f->mono.load(std::memory_order_relaxed);
-                            const unsigned chL = f->destChL.load(std::memory_order_relaxed) % outCh;
-                            const unsigned chR = f->destChR.load(std::memory_order_relaxed) % outCh;
+                            const float targetGate = (!active || chBad || globalMute || routeMuted || (soloActive && !routeSolo))
+                                ? 0.0f : 1.0f;
+                            const float targetFader = dbToLinear(f->gainDb.load(std::memory_order_relaxed));
 
-                            if (!hasAudio && f->currentLinearGain == 0.0f && targetGain == 0.0f) {
+                            if (!pullRes.hasAudio && f->currentGateGain <= 0.0f && targetGate <= 0.0f) {
+                                if (retiring) f->retiredFadeDone.store(true, std::memory_order_release);
+                                f->signalPresent.store(false, std::memory_order_relaxed);
+                                f->outputMeter.report(0.0f, 0.0f, 0.0f, 0.0f);
                                 continue;
                             }
 
+                            const bool swap = f->swapLR.load(std::memory_order_relaxed);
+                            const bool mono = f->mono.load(std::memory_order_relaxed);
+                            const bool monoTarget = (chL == chR);
+
                             float pL = 0.0f, pR = 0.0f;
                             double sumSqL = 0.0, sumSqR = 0.0;
-                            float g = f->currentLinearGain;
+                            float gate = f->currentGateGain;
+                            float fader = f->smoothedFaderLinear;
 
-                            for (UINT32 i = 0; i < frames; ++i) {
-                                if (g < targetGain) g = std::min(targetGain, g + rampStep);
-                                else if (g > targetGain) g = std::max(targetGain, g - rampStep);
+                            for (std::size_t i = 0; i < nFrames; ++i) {
+                                // Exact 15 ms time-counted linear gate ramp (mute/solo/fade-out)
+                                if (gate < targetGate) gate = std::min(targetGate, gate + gateRampStep);
+                                else if (gate > targetGate) gate = std::max(targetGate, gate - gateRampStep);
 
-                                float l = hasAudio ? routeScratch[i].left : 0.0f;
-                                float r = hasAudio ? routeScratch[i].right : 0.0f;
+                                // Zipper-free one-pole exponential fader smoother
+                                fader += faderAlpha * (targetFader - fader);
+
+                                const float g = gate * fader;
+                                float l = pullRes.hasAudio ? routeScratch[i].left : 0.0f;
+                                float r = pullRes.hasAudio ? routeScratch[i].right : 0.0f;
                                 if (swap) std::swap(l, r);
-                                if (mono) {
+                                if (mono || monoTarget) {
                                     const float m = 0.5f * (l + r);
                                     l = m;
                                     r = m;
@@ -675,118 +896,200 @@ private:
                                 pR = std::max(pR, std::abs(r));
                                 sumSqL += static_cast<double>(l) * l;
                                 sumSqR += static_cast<double>(r) * r;
-                                mixScratch[static_cast<std::size_t>(i) * outCh + chL] += l;
-                                mixScratch[static_cast<std::size_t>(i) * outCh + chR] += r;
+
+                                if (!chBad) {
+                                    if (monoTarget) {
+                                        // Single write on mono destination channel (no +6 dB double sum)
+                                        mixScratch[i * outCh + chL] += l;
+                                    } else {
+                                        mixScratch[i * outCh + chL] += l;
+                                        mixScratch[i * outCh + chR] += r;
+                                    }
+                                }
                             }
-                            f->currentLinearGain = g;
+                            f->currentGateGain = gate;
+                            f->smoothedFaderLinear = fader;
+                            if (retiring && gate <= 0.0001f) {
+                                f->retiredFadeDone.store(true, std::memory_order_release);
+                            }
                             if (pL > 0.999f || pR > 0.999f) f->clipped.store(true, std::memory_order_relaxed);
+                            const bool hasSig = (pL > 0.0002f || pR > 0.0002f);
+                            f->signalPresent.store(hasSig, std::memory_order_relaxed);
                             f->outputMeter.report(pL, pR,
-                                static_cast<float>(std::sqrt(sumSqL / frames)),
-                                static_cast<float>(std::sqrt(sumSqR / frames)));
+                                static_cast<float>(std::sqrt(sumSqL / nFrames)),
+                                static_cast<float>(std::sqrt(sumSqR / nFrames)));
                             if (pL > 0.0f || pR > 0.0f) anyNonSilent = true;
                         }
 
                         BYTE* outBuf = nullptr;
-                        check(renderer.render->GetBuffer(frames, &outBuf), L"Get output render buffer");
+                        check(renderer.render->GetBuffer(static_cast<UINT32>(nFrames), &outBuf), L"Get output render buffer");
                         if (!anyNonSilent) {
-                            check(renderer.render->ReleaseBuffer(frames, AUDCLNT_BUFFERFLAGS_SILENT), L"Release silent buffer");
+                            check(renderer.render->ReleaseBuffer(static_cast<UINT32>(nFrames), AUDCLNT_BUFFERFLAGS_SILENT),
+                                L"Release silent buffer");
                             masterMeter.report(0.0f, 0.0f, 0.0f, 0.0f);
                         } else {
                             auto* dst = reinterpret_cast<float*>(outBuf);
                             float mPeakL = 0.0f, mPeakR = 0.0f;
                             double mSqL = 0.0, mSqR = 0.0;
-                            const std::size_t total = static_cast<std::size_t>(frames) * outCh;
-                            for (std::size_t i = 0; i < total; ++i) {
-                                dst[i] = softLimit(mixScratch[i]);
+                            bool preLimiterOverload = false;
+
+                            // Pre-limiter bus clip across ALL routed channels + soft-limiting
+                            for (std::size_t i = 0; i < totalSamples; ++i) {
+                                const float pre = mixScratch[i];
+                                if (std::abs(pre) > 0.999f) preLimiterOverload = true;
+                                dst[i] = softLimit(pre);
                             }
-                            for (UINT32 i = 0; i < frames; ++i) {
-                                const float l = dst[static_cast<std::size_t>(i) * outCh];
-                                const float r = dst[static_cast<std::size_t>(i) * outCh + 1];
-                                mPeakL = std::max(mPeakL, std::abs(l));
-                                mPeakR = std::max(mPeakR, std::abs(r));
-                                mSqL += static_cast<double>(l) * l;
-                                mSqR += static_cast<double>(r) * r;
+                            if (preLimiterOverload) busClipped.store(true, std::memory_order_relaxed);
+
+                            // Master bus L/R peaks represent max across all even/odd output channels
+                            for (std::size_t i = 0; i < nFrames; ++i) {
+                                float frameL = 0.0f, frameR = 0.0f;
+                                for (unsigned c = 0; c < outCh; ++c) {
+                                    const float s = dst[i * outCh + c];
+                                    if ((c & 1u) == 0) frameL = std::max(frameL, std::abs(s));
+                                    else frameR = std::max(frameR, std::abs(s));
+                                }
+                                if (outCh == 1) frameR = frameL;
+                                mPeakL = std::max(mPeakL, frameL);
+                                mPeakR = std::max(mPeakR, frameR);
+                                mSqL += static_cast<double>(frameL) * frameL;
+                                mSqR += static_cast<double>(frameR) * frameR;
                             }
-                            check(renderer.render->ReleaseBuffer(frames, 0), L"Submit mixed output samples");
+                            check(renderer.render->ReleaseBuffer(static_cast<UINT32>(nFrames), 0), L"Submit mixed samples");
                             masterMeter.report(mPeakL, mPeakR,
-                                static_cast<float>(std::sqrt(mSqL / frames)),
-                                static_cast<float>(std::sqrt(mSqR / frames)));
+                                static_cast<float>(std::sqrt(mSqL / nFrames)),
+                                static_cast<float>(std::sqrt(mSqR / nFrames)));
                         }
+
+                        ackedGen.store(list->generation, std::memory_order_release);
                     }
 
                     masterMeter.clear();
-                    setAllStatus(RouteState::WaitingForOutput, L"Output unavailable. Waiting for " + endpointName + L".");
-                    waiting = true;
+                    setNodeStatus(RouteState::WaitingForOutput, L"Output unavailable — waiting for " + endpointName + L".");
                 } catch (const AudioError& e) {
-                    if (!endpointLost(e.code)) {
-                        setAllStatus(RouteState::Error, describe(e));
+                    if (!isRetryableAudioError(e.code)) {
+                        permanentError.store(true, std::memory_order_release);
+                        setNodeStatus(RouteState::Error, friendlyAudioError(e.code, e.action));
                         return;
                     }
                     masterMeter.clear();
-                    if (!waiting) {
-                        setAllStatus(RouteState::WaitingForOutput, L"Output unavailable. Waiting for " + endpointName + L".");
-                    }
-                    waiting = true;
+                    setNodeStatus(endpointLost(e.code) ? RouteState::WaitingForOutput : RouteState::Retrying,
+                        friendlyAudioError(e.code, e.action));
+                    if (WaitForSingleObject(stopEvent.get(), backoffMs) == WAIT_OBJECT_0) return;
+                    backoffMs = std::min<DWORD>(5000, backoffMs * 2);
                 }
             }
         } catch (const AudioError& e) {
-            setAllStatus(RouteState::Error, describe(e));
+            permanentError.store(true, std::memory_order_release);
+            setNodeStatus(RouteState::Error, friendlyAudioError(e.code, e.action));
         } catch (...) {
-            setAllStatus(RouteState::Error, L"Unexpected output worker error");
+            permanentError.store(true, std::memory_order_release);
+            setNodeStatus(RouteState::Error, L"Unexpected output worker error.");
         }
     }
 };
 
-RoutingEngine::RoutingEngine()
-    : stopControlEvent(makeEvent(true)), wakeControlEvent(makeEvent(false)) {
+uint64_t RoutingEngine::parseNumericRouteId(const std::string& id) {
+    if (id.rfind("r-", 0) != 0 || id.size() <= 2) return 0;
+    uint64_t val = 0;
+    for (std::size_t i = 2; i < id.size(); ++i) {
+        if (id[i] < '0' || id[i] > '9') return 0;
+        val = val * 10 + static_cast<uint64_t>(id[i] - '0');
+    }
+    return val;
+}
+
+bool RoutingEngine::isFeedbackOrLoopRisk(SourceKind kind, std::wstring_view srcName, std::wstring_view dstName) {
+    if (kind == SourceKind::CaptureDevice || kind == SourceKind::SystemAudio) return true;
+    // Extra safety: virtual cable output back into matching virtual cable input
+    if (containsI(srcName, L"cable out") && containsI(dstName, L"cable in")) return true;
+    if (containsI(srcName, L"voicemeeter") && containsI(dstName, L"voicemeeter")) return true;
+    if (containsI(srcName, L"stereo mix")) return true;
+    return false;
+}
+
+RoutingEngine::RoutingEngine(EngineOptions opts)
+    : options(std::move(opts)), stopControlEvent(makeEvent(true)), wakeControlEvent(makeEvent(false)) {
     static GdiPlusSession gdiplus;
     snapshots.resize(6);
     for (int i = 0; i < 6; ++i) {
         snapshots[i].slot = i + 1;
         snapshots[i].name = "Scene " + std::to_string(i + 1);
     }
-    loadStateFromDisk();
+    if (options.persistState || !options.statePathOverride.empty()) {
+        loadStateFromDisk();
+    }
     controlThread = std::thread([this] { controlLoop(); });
 }
 
 RoutingEngine::~RoutingEngine() {
+    flushStateNow();
     SetEvent(stopControlEvent.get());
     SetEvent(wakeControlEvent.get());
     if (controlThread.joinable()) controlThread.join();
+
+    std::vector<std::shared_ptr<SourceNode>> retireSrc;
+    std::vector<std::shared_ptr<DestNode>> retireDst;
     {
         std::lock_guard lock(mutex);
+        for (auto& [k, n] : sourceNodes) retireSrc.push_back(std::move(n));
+        for (auto& [k, n] : destNodes) retireDst.push_back(std::move(n));
         sourceNodes.clear();
         destNodes.clear();
         routes.clear();
     }
+    retireSrc.clear();
+    retireDst.clear();
 }
 
 void RoutingEngine::notifyTopologyChanged() {
     SetEvent(wakeControlEvent.get());
 }
 
+void RoutingEngine::advanceIdFloorLocked(const std::vector<RouteConfig>& list) {
+    uint64_t hi = nextRouteSeq.load(std::memory_order_relaxed);
+    for (const auto& r : list) {
+        const uint64_t n = parseNumericRouteId(r.id);
+        if (n >= hi) hi = n + 1;
+    }
+    nextRouteSeq.store(hi, std::memory_order_relaxed);
+}
+
+void RoutingEngine::pushUndoLocked(std::string label) {
+    UndoFrame frame;
+    frame.label = std::move(label);
+    frame.activeSceneSlot = activeSceneSlot;
+    for (const auto& e : routes) frame.routes.push_back(e.config);
+    undoStack.push_back(std::move(frame));
+    if (undoStack.size() > 20) undoStack.erase(undoStack.begin());
+}
+
+void RoutingEngine::markStateDirtyLocked() {
+    graphRevision.fetch_add(1, std::memory_order_relaxed);
+    if (activeSceneSlot > 0) sceneModified = true;
+    if (options.persistState || !options.statePathOverride.empty()) {
+        stateDirty = true;
+        if (stateDirtySince == 0) stateDirtySince = GetTickCount64();
+    }
+}
+
 void RoutingEngine::controlLoop() {
     try {
         const Apartment apartment;
         auto enumerator = makeEnumerator();
-        DeviceNotifier notifier(enumerator.Get(), [this](const std::wstring& endpointId, const wchar_t*) {
-            {
-                std::lock_guard lock(mutex);
-                if (!endpointId.empty()) {
-                    if (auto it = destNodes.find(endpointId); it != destNodes.end()) {
-                        it->second->invalidated.store(true, std::memory_order_release);
-                    }
-                    const std::string capKey = "cap:" + toUtf8(endpointId);
-                    if (auto it = sourceNodes.find(capKey); it != sourceNodes.end()) {
-                        it->second->invalidated.store(true, std::memory_order_release);
-                    }
-                }
-            }
-            notifyTopologyChanged();
+        // 100% LOCK-FREE IMMNotificationClient callback (satisfies Microsoft non-blocking contract)
+        DeviceNotifier notifier(enumerator.Get(), [this](const std::wstring&, const wchar_t*) {
+            deviceEventGen.fetch_add(1, std::memory_order_release);
+            SetEvent(wakeControlEvent.get());
         });
 
         const HANDLE events[] = {stopControlEvent.get(), wakeControlEvent.get()};
         for (;;) {
+            std::vector<std::shared_ptr<SourceNode>> retireSrc;
+            std::vector<std::shared_ptr<DestNode>> retireDst;
+            Json pendingSaveDoc;
+            bool shouldSaveNow = false;
+
             try {
                 auto nextOutputs = listEndpoints(enumerator.Get(), DEVICE_STATE_ACTIVE, eRender);
                 auto nextInputs = listEndpoints(enumerator.Get(), DEVICE_STATE_ACTIVE, eCapture);
@@ -800,64 +1103,147 @@ void RoutingEngine::controlLoop() {
                     if (a.isDefault != b.isDefault) return a.isDefault;
                     return a.name < b.name;
                 });
-                std::sort(nextSessions.begin(), nextSessions.end(), [](const Session& a, const Session& b) {
+
+                // Group multi-process sessions by normalized identityKey (eliminates duplicate Discord/Chrome rows)
+                std::vector<GroupedApp> grouped;
+                std::unordered_map<std::wstring, std::size_t> groupIdx;
+                for (const auto& s : nextSessions) {
+                    const std::wstring& key = s.identityKey.empty() ? toLowerW(s.app) : s.identityKey;
+                    auto it = groupIdx.find(key);
+                    if (it == groupIdx.end()) {
+                        GroupedApp g;
+                        g.rootPid = s.rootPid ? s.rootPid : s.pid;
+                        g.pids.push_back(s.pid);
+                        g.exe = s.app;
+                        g.exePath = s.exePath;
+                        g.identityKey = key;
+                        g.name = s.displayName;
+                        g.endpoint = s.endpoint;
+                        g.endpointId = s.endpointId;
+                        g.active = s.active;
+                        g.muted = s.muted;
+                        g.peak = s.peak;
+                        g.streamCount = 1;
+                        groupIdx.emplace(key, grouped.size());
+                        grouped.push_back(std::move(g));
+                    } else {
+                        auto& g = grouped[it->second];
+                        if (std::find(g.pids.begin(), g.pids.end(), s.pid) == g.pids.end()) g.pids.push_back(s.pid);
+                        ++g.streamCount;
+                        if (s.peak > g.peak) g.peak = s.peak;
+                        if (s.active && !g.active) {
+                            g.active = true;
+                            g.endpoint = s.endpoint;
+                            g.endpointId = s.endpointId;
+                            g.muted = s.muted;
+                            g.rootPid = s.rootPid ? s.rootPid : s.pid;
+                        } else if (s.active && s.peak >= g.peak) {
+                            g.endpoint = s.endpoint;
+                            g.endpointId = s.endpointId;
+                            g.muted = s.muted;
+                        }
+                    }
+                }
+                std::sort(grouped.begin(), grouped.end(), [](const GroupedApp& a, const GroupedApp& b) {
                     if (a.active != b.active) return a.active;
-                    if (a.displayName != b.displayName) return a.displayName < b.displayName;
-                    return a.pid < b.pid;
+                    if (a.name != b.name) return a.name < b.name;
+                    return a.rootPid < b.rootPid;
                 });
 
                 std::lock_guard lock(mutex);
                 cachedOutputs = std::move(nextOutputs);
                 cachedInputs = std::move(nextInputs);
                 cachedSessions = std::move(nextSessions);
+                cachedApps = std::move(grouped);
+
+                // Reclaim retired FeedLists on all active nodes
+                for (auto& [k, n] : sourceNodes) n->reclaimRetired();
+                for (auto& [k, n] : destNodes) n->reclaimRetired();
 
                 bool needsRebuild = false;
 
-                // Refresh double-monitoring telemetry & auto-reattach exited apps
+                // Refresh original-endpoint telemetry & auto-reattach exited apps by stable identityKey
                 for (auto& entry : routes) {
                     if (entry.config.sourceKind != SourceKind::App) continue;
 
-                    // Check if source node exited
                     const std::string curKey = "app:" + std::to_string(entry.config.sourcePid);
                     auto snIt = sourceNodes.find(curKey);
-                    const bool pidDead = (entry.config.sourcePid == 0) || (snIt != sourceNodes.end() && snIt->second->exited.load(std::memory_order_acquire));
+                    const bool pidDead = (entry.config.sourcePid == 0) ||
+                        (snIt != sourceNodes.end() && snIt->second->exited.load(std::memory_order_acquire));
 
-                    // Try auto-reattach by exe name if dead or not yet bound
-                    if (pidDead && !entry.config.sourceExe.empty()) {
-                        for (const auto& s : cachedSessions) {
-                            if (equalsIgnoreCase(s.app, entry.config.sourceExe)) {
-                                entry.config.sourcePid = s.pid;
-                                entry.config.sourceName = s.displayName;
+                    if (pidDead) {
+                        const std::wstring wantKey = !entry.config.sourceIdentityKey.empty()
+                            ? entry.config.sourceIdentityKey : toLowerW(entry.config.sourceExe);
+                        for (const auto& g : cachedApps) {
+                            if (g.identityKey == wantKey || toLowerW(g.exe) == toLowerW(entry.config.sourceExe)) {
+                                entry.config.sourcePid = g.rootPid;
+                                entry.config.sourceName = g.name;
+                                entry.config.sourceIdentityKey = g.identityKey;
                                 needsRebuild = true;
                                 break;
                             }
                         }
                     }
 
-                    // Update original playback / double-monitoring status
+                    // Double-monitoring & Windows Mixer mute detection across all sessions in app group
                     entry.doubleMonitoringSameEndpoint = false;
                     entry.originalActive = false;
                     entry.originalMuted = false;
                     entry.originalEndpointId.clear();
                     entry.originalEndpointName.clear();
+                    const std::wstring wantKey = !entry.config.sourceIdentityKey.empty()
+                        ? entry.config.sourceIdentityKey : toLowerW(entry.config.sourceExe);
                     for (const auto& s : cachedSessions) {
-                        if (s.pid == entry.config.sourcePid) {
-                            entry.originalActive = s.active;
-                            entry.originalMuted = s.muted;
+                        const bool match = (s.pid == entry.config.sourcePid || s.rootPid == entry.config.sourcePid ||
+                            (!wantKey.empty() && s.identityKey == wantKey));
+                        if (!match) continue;
+                        if (s.active || entry.originalEndpointId.empty()) {
+                            entry.originalActive = entry.originalActive || s.active;
                             entry.originalEndpointId = s.endpointId;
                             entry.originalEndpointName = s.endpoint;
-                            if (!s.muted && s.endpointId == entry.config.destEndpointId) {
-                                entry.doubleMonitoringSameEndpoint = true;
-                            }
-                            break;
+                        }
+                        if (s.muted && (s.active || !entry.originalActive)) {
+                            entry.originalMuted = true;
+                        }
+                        if (!s.muted && s.endpointId == entry.config.destEndpointId) {
+                            entry.doubleMonitoringSameEndpoint = true;
                         }
                     }
                 }
 
-                if (needsRebuild) rebuildGraphLocked();
+                if (needsRebuild) rebuildGraphLocked(retireSrc, retireDst);
+
+                // Debounced 500 ms persistence snapshot (written OFF-LOCK below!)
+                if (stateDirty && stateDirtySince > 0 && (GetTickCount64() - stateDirtySince) >= 500) {
+                    stateDirty = false;
+                    stateDirtySince = 0;
+                    shouldSaveNow = true;
+                    pendingSaveDoc = Json::object();
+                    pendingSaveDoc["version"] = 2;
+                    pendingSaveDoc["restoreOnLaunch"] = restoreOnLaunch.load(std::memory_order_relaxed);
+                    Json rArr = Json::array();
+                    for (const auto& e : routes) rArr.push(routeConfigToJson(e.config));
+                    pendingSaveDoc["routes"] = std::move(rArr);
+                    Json sArr = Json::array();
+                    for (const auto& s : snapshots) {
+                        Json sj = Json::object();
+                        sj["slot"] = s.slot;
+                        sj["name"] = s.name;
+                        sj["populated"] = s.populated;
+                        Json sr = Json::array();
+                        for (const auto& rc : s.routes) sr.push(routeConfigToJson(rc));
+                        sj["routes"] = std::move(sr);
+                        sArr.push(std::move(sj));
+                    }
+                    pendingSaveDoc["snapshots"] = std::move(sArr);
+                }
             } catch (...) {
-                // Keep control thread alive across transient WASAPI/COM errors
             }
+
+            // Destroy retired worker nodes & flush state strictly OUTSIDE engine.mutex!
+            retireSrc.clear();
+            retireDst.clear();
+            if (shouldSaveNow) writeStateSnapshot(pendingSaveDoc);
 
             const DWORD wait = WaitForMultipleObjects(ARRAYSIZE(events), events, FALSE, 250);
             if (wait == WAIT_OBJECT_0) return;
@@ -866,17 +1252,12 @@ void RoutingEngine::controlLoop() {
     }
 }
 
-void RoutingEngine::rebuildGraphLocked() {
-    // Recompute anySolo
-    bool solo = false;
-    for (const auto& e : routes) {
-        if (e.config.enabled && e.config.solo) { solo = true; break; }
-    }
-    anySolo.store(solo, std::memory_order_release);
+void RoutingEngine::rebuildGraphLocked(std::vector<std::shared_ptr<SourceNode>>& retireSrc,
+    std::vector<std::shared_ptr<DestNode>>& retireDst) {
 
-    // Group feeds by source key & dest id
     std::unordered_map<std::string, std::vector<std::shared_ptr<RouteFeed>>> wantedSources;
-    std::unordered_map<std::string, std::pair<SourceKind, std::pair<DWORD, std::wstring>>> sourceSpecs;
+    struct SrcSpec { SourceKind kind; DWORD pid; std::wstring capId; };
+    std::unordered_map<std::string, SrcSpec> sourceSpecs;
     std::unordered_map<std::wstring, std::vector<std::shared_ptr<RouteFeed>>> wantedDests;
     std::unordered_map<std::wstring, std::wstring> destNames;
 
@@ -888,23 +1269,22 @@ void RoutingEngine::rebuildGraphLocked() {
         e.feed->swapLR.store(e.config.swapLR, std::memory_order_relaxed);
         e.feed->mono.store(e.config.mono, std::memory_order_relaxed);
         e.feed->enabled.store(e.config.enabled, std::memory_order_relaxed);
-        e.feed->destChL.store(e.config.destChL, std::memory_order_relaxed);
-        e.feed->destChR.store(e.config.destChR, std::memory_order_relaxed);
+        e.feed->packedSrcCh.store(packChannels(e.config.srcChL, e.config.srcChR), std::memory_order_relaxed);
+        e.feed->inputMode.store(static_cast<int>(e.config.inputMode), std::memory_order_relaxed);
+        e.feed->packedDestCh.store(packChannels(e.config.destChL, e.config.destChR), std::memory_order_relaxed);
 
-        if (!e.config.enabled) {
-            e.feed->setSourceStatus(RouteState::Idle, L"Route paused");
-            e.feed->setDestStatus(RouteState::Idle, L"Route paused");
-            continue;
-        }
+        if (!e.config.enabled) continue;
 
         if (e.config.sourceKind == SourceKind::App && e.config.sourcePid == 0) {
-            e.feed->setSourceStatus(RouteState::WaitingForApp, L"Waiting for " + e.config.sourceName + L" to start.");
+            // Waiting for app relaunch — keep destination registered if other routes share it
         } else {
             const std::string sKey = e.config.sourceKind == SourceKind::App
                 ? ("app:" + std::to_string(e.config.sourcePid))
-                : ("cap:" + toUtf8(e.config.sourceEndpointId));
+                : e.config.sourceKind == SourceKind::SystemAudio
+                    ? "sys:all"
+                    : ("cap:" + toUtf8(e.config.sourceEndpointId));
             wantedSources[sKey].push_back(e.feed);
-            sourceSpecs[sKey] = {e.config.sourceKind, {e.config.sourcePid, e.config.sourceEndpointId}};
+            sourceSpecs[sKey] = {e.config.sourceKind, e.config.sourcePid, e.config.sourceEndpointId};
         }
 
         if (!e.config.destEndpointId.empty()) {
@@ -913,146 +1293,307 @@ void RoutingEngine::rebuildGraphLocked() {
         }
     }
 
-    // Tear down unused or dead source nodes
+    // Move unused or exited source nodes to retireSrc (joined OUTSIDE mutex)
     for (auto it = sourceNodes.begin(); it != sourceNodes.end();) {
         const bool needed = wantedSources.find(it->first) != wantedSources.end();
-        const bool dead = it->second->exited.load(std::memory_order_acquire);
-        if (!needed || dead) it = sourceNodes.erase(it);
-        else ++it;
+        const bool dead = it->second->exited.load(std::memory_order_acquire) ||
+            it->second->permanentError.load(std::memory_order_acquire);
+        if (!needed || dead) {
+            retireSrc.push_back(std::move(it->second));
+            it = sourceNodes.erase(it);
+        } else {
+            ++it;
+        }
     }
-    // Create or update needed source nodes
     for (const auto& [sKey, feedList] : wantedSources) {
         auto it = sourceNodes.find(sKey);
         if (it == sourceNodes.end()) {
             const auto& spec = sourceSpecs[sKey];
-            auto node = std::make_shared<SourceNode>(sKey, spec.first, spec.second.first, spec.second.second, wakeControlEvent.get());
-            node->setFeeds(feedList);
+            auto node = std::make_shared<SourceNode>(sKey, spec.kind, spec.pid, spec.capId,
+                wakeControlEvent.get(), deviceEventGen, feedList);
             sourceNodes.emplace(sKey, std::move(node));
         } else {
-            it->second->setFeeds(feedList);
+            it->second->publishFeeds(feedList);
         }
     }
 
-    // Tear down unused dest nodes
+    // Move unused dest nodes to retireDst (joined OUTSIDE mutex)
     for (auto it = destNodes.begin(); it != destNodes.end();) {
-        if (wantedDests.find(it->first) == wantedDests.end()) it = destNodes.erase(it);
-        else ++it;
+        if (wantedDests.find(it->first) == wantedDests.end()) {
+            retireDst.push_back(std::move(it->second));
+            it = destNodes.erase(it);
+        } else {
+            ++it;
+        }
     }
-    // Create or update needed dest nodes
     for (const auto& [dId, feedList] : wantedDests) {
         auto it = destNodes.find(dId);
         if (it == destNodes.end()) {
-            auto node = std::make_shared<DestNode>(dId, destNames[dId], panicMute, anySolo);
-            node->setFeeds(feedList);
+            auto node = std::make_shared<DestNode>(dId, destNames[dId], panicMute, deviceEventGen, feedList);
             destNodes.emplace(dId, std::move(node));
         } else {
-            it->second->setFeeds(feedList);
+            it->second->publishFeeds(feedList);
         }
     }
 }
 
 std::string RoutingEngine::addRoute(RouteConfig config) {
-    std::lock_guard lock(mutex);
-    if (config.id.empty()) {
-        config.id = "r-" + std::to_string(nextRouteSeq.fetch_add(1));
-    }
-    // Avoid exact duplicate source->dest pair
-    for (const auto& existing : routes) {
-        const bool sameSource = existing.config.sourceKind == config.sourceKind &&
-            ((config.sourceKind == SourceKind::App && existing.config.sourcePid == config.sourcePid && config.sourcePid != 0) ||
-             (config.sourceKind == SourceKind::CaptureDevice && existing.config.sourceEndpointId == config.sourceEndpointId));
-        if (sameSource && existing.config.destEndpointId == config.destEndpointId &&
-            existing.config.destChL == config.destChL && existing.config.destChR == config.destChR) {
-            return existing.config.id;
+    std::vector<std::shared_ptr<SourceNode>> retireSrc;
+    std::vector<std::shared_ptr<DestNode>> retireDst;
+    std::string id;
+    {
+        std::lock_guard lock(mutex);
+        if (config.id.empty()) {
+            config.id = "r-" + std::to_string(nextRouteSeq.fetch_add(1));
+        } else {
+            // Prevent ID collision if caller supplied an existing ID
+            for (const auto& ex : routes) {
+                if (ex.config.id == config.id) {
+                    config.id = "r-" + std::to_string(nextRouteSeq.fetch_add(1));
+                    break;
+                }
+            }
+            const uint64_t n = parseNumericRouteId(config.id);
+            if (n >= nextRouteSeq.load()) nextRouteSeq.store(n + 1);
         }
-    }
-    // Resolve friendly names from cache if empty
-    if (config.sourceName.empty()) {
-        if (config.sourceKind == SourceKind::App) {
-            for (const auto& s : cachedSessions) {
-                if (s.pid == config.sourcePid) {
-                    config.sourceName = s.displayName;
-                    config.sourceExe = s.app;
+
+        // Resolve names & identity from live cache
+        if (config.sourceKind == SourceKind::SystemAudio) {
+            config.sourceName = L"System Audio (All Apps)";
+            config.sourceExe = L"system";
+            config.sourceIdentityKey = L"system:all";
+        } else if (config.sourceKind == SourceKind::App) {
+            for (const auto& g : cachedApps) {
+                const bool matchPid = (config.sourcePid != 0 &&
+                    (g.rootPid == config.sourcePid ||
+                     std::find(g.pids.begin(), g.pids.end(), config.sourcePid) != g.pids.end()));
+                const bool matchKey = (!config.sourceIdentityKey.empty() && g.identityKey == config.sourceIdentityKey);
+                if (matchPid || matchKey) {
+                    config.sourcePid = g.rootPid;
+                    if (config.sourceName.empty()) config.sourceName = g.name;
+                    if (config.sourceExe.empty()) config.sourceExe = g.exe;
+                    if (config.sourceIdentityKey.empty()) config.sourceIdentityKey = g.identityKey;
                     break;
                 }
             }
         } else {
             for (const auto& ep : cachedInputs) {
-                if (ep.id == config.sourceEndpointId) { config.sourceName = ep.name; break; }
+                if (ep.id == config.sourceEndpointId) {
+                    if (config.sourceName.empty()) config.sourceName = ep.name;
+                    break;
+                }
             }
         }
-    }
-    if (config.destName.empty()) {
-        for (const auto& ep : cachedOutputs) {
-            if (ep.id == config.destEndpointId) { config.destName = ep.name; break; }
-        }
-    }
 
-    auto feed = std::make_shared<RouteFeed>();
-    feed->routeId = config.id;
-    RouteEntry entry;
-    entry.config = std::move(config);
-    entry.feed = std::move(feed);
-    const std::string id = entry.config.id;
-    routes.push_back(std::move(entry));
-    rebuildGraphLocked();
-    saveStateToDisk();
+        if (config.destName.empty()) {
+            for (const auto& ep : cachedOutputs) {
+                if (ep.id == config.destEndpointId) { config.destName = ep.name; break; }
+            }
+        }
+
+        // Deduplicate exact same (source, srcCh, inputMode, dest, destCh)
+        for (const auto& ex : routes) {
+            const bool sameSrc = ex.config.sourceKind == config.sourceKind &&
+                ((config.sourceKind == SourceKind::SystemAudio) ||
+                 (config.sourceKind == SourceKind::App &&
+                  ((!config.sourceIdentityKey.empty() && ex.config.sourceIdentityKey == config.sourceIdentityKey) ||
+                   (config.sourcePid != 0 && ex.config.sourcePid == config.sourcePid))) ||
+                 (config.sourceKind == SourceKind::CaptureDevice &&
+                  ex.config.sourceEndpointId == config.sourceEndpointId &&
+                  ex.config.srcChL == config.srcChL && ex.config.srcChR == config.srcChR &&
+                  ex.config.inputMode == config.inputMode));
+            if (sameSrc && ex.config.destEndpointId == config.destEndpointId &&
+                ex.config.destChL == config.destChL && ex.config.destChR == config.destChR) {
+                return ex.config.id;
+            }
+        }
+
+        // Engine-enforced acoustic & digital feedback guard across ALL creation paths
+        if (isFeedbackOrLoopRisk(config.sourceKind, config.sourceName, config.destName)) {
+            config.muted = true;
+            config.autoMutedForSafety = true;
+        }
+
+        pushUndoLocked("Add route");
+        auto feed = std::make_shared<RouteFeed>();
+        feed->routeId = config.id;
+        feed->smoothedFaderLinear = dbToLinear(config.gainDb);
+        RouteEntry entry;
+        entry.config = std::move(config);
+        entry.feed = std::move(feed);
+        id = entry.config.id;
+        routes.push_back(std::move(entry));
+        rebuildGraphLocked(retireSrc, retireDst);
+        markStateDirtyLocked();
+    }
+    retireSrc.clear();
+    retireDst.clear();
     notifyTopologyChanged();
     return id;
 }
 
 bool RoutingEngine::removeRoute(const std::string& id) {
-    std::lock_guard lock(mutex);
-    const auto before = routes.size();
-    routes.erase(std::remove_if(routes.begin(), routes.end(), [&](const RouteEntry& e) { return e.config.id == id; }), routes.end());
-    if (routes.size() == before) return false;
-    rebuildGraphLocked();
-    saveStateToDisk();
+    std::vector<std::shared_ptr<SourceNode>> retireSrc;
+    std::vector<std::shared_ptr<DestNode>> retireDst;
+    std::shared_ptr<RouteFeed> fadingFeed;
+    {
+        std::lock_guard lock(mutex);
+        auto it = std::find_if(routes.begin(), routes.end(), [&](const RouteEntry& e) { return e.config.id == id; });
+        if (it == routes.end()) return false;
+        pushUndoLocked("Remove route");
+        fadingFeed = it->feed;
+        if (fadingFeed) fadingFeed->retiring.store(true, std::memory_order_release);
+    }
+    // Wait up to 25 ms for smooth fade-out before detaching feed from DestNode
+    if (fadingFeed) {
+        const ULONGLONG deadline = GetTickCount64() + 25;
+        while (!fadingFeed->retiredFadeDone.load(std::memory_order_acquire) && GetTickCount64() < deadline) {
+            Sleep(3);
+        }
+    }
+    {
+        std::lock_guard lock(mutex);
+        routes.erase(std::remove_if(routes.begin(), routes.end(), [&](const RouteEntry& e) { return e.config.id == id; }), routes.end());
+        rebuildGraphLocked(retireSrc, retireDst);
+        markStateDirtyLocked();
+    }
+    retireSrc.clear();
+    retireDst.clear();
     return true;
 }
 
 bool RoutingEngine::updateRoute(const std::string& id, const Json& patch) {
-    std::lock_guard lock(mutex);
-    for (auto& e : routes) {
-        if (e.config.id != id) continue;
+    std::vector<std::shared_ptr<SourceNode>> retireSrc;
+    std::vector<std::shared_ptr<DestNode>> retireDst;
+    std::shared_ptr<RouteFeed> oldRetiringFeed;
+    bool destChanged = false;
+    {
+        std::lock_guard lock(mutex);
+        auto it = std::find_if(routes.begin(), routes.end(), [&](const RouteEntry& e) { return e.config.id == id; });
+        if (it == routes.end()) return false;
+        auto& e = *it;
+
         bool topologyChanged = false;
-        if (const auto* v = patch.find("gainDb")) e.config.gainDb = std::clamp(static_cast<float>(v->asDouble(0.0)), -60.0f, 12.0f);
-        if (const auto* v = patch.find("muted")) e.config.muted = v->asBool();
-        if (const auto* v = patch.find("solo")) { e.config.solo = v->asBool(); topologyChanged = true; }
-        if (const auto* v = patch.find("swapLR")) e.config.swapLR = v->asBool();
-        if (const auto* v = patch.find("mono")) e.config.mono = v->asBool();
-        if (const auto* v = patch.find("enabled")) { e.config.enabled = v->asBool(true); topologyChanged = true; }
-        if (const auto* v = patch.find("destChL")) e.config.destChL = v->asUint(0);
-        if (const auto* v = patch.find("destChR")) e.config.destChR = v->asUint(1);
-        if (const auto* v = patch.find("destEndpointId")) {
-            e.config.destEndpointId = v->asWide();
-            for (const auto& ep : cachedOutputs) {
-                if (ep.id == e.config.destEndpointId) { e.config.destName = ep.name; break; }
-            }
+        if (const auto* v = patch.find("gainDb")) {
+            e.config.gainDb = std::clamp(static_cast<float>(v->asDouble(0.0)), -60.0f, 12.0f);
+        }
+        if (const auto* v = patch.find("muted")) {
+            e.config.muted = v->asBool();
+            if (!e.config.muted) e.config.autoMutedForSafety = false;
+        }
+        if (const auto* v = patch.find("solo")) {
+            e.config.solo = v->asBool();
             topologyChanged = true;
         }
-        if (e.feed) {
+        if (const auto* v = patch.find("swapLR")) e.config.swapLR = v->asBool();
+        if (const auto* v = patch.find("mono")) e.config.mono = v->asBool();
+        if (const auto* v = patch.find("enabled")) {
+            e.config.enabled = v->asBool(true);
+            topologyChanged = true;
+        }
+        if (const auto* v = patch.find("srcChL")) e.config.srcChL = v->asUint(0);
+        if (const auto* v = patch.find("srcChR")) e.config.srcChR = v->asUint(1);
+        if (const auto* v = patch.find("inputMode")) e.config.inputMode = inputModeFromString(v->asString());
+        if (const auto* v = patch.find("destChL")) e.config.destChL = v->asUint(0);
+        if (const auto* v = patch.find("destChR")) e.config.destChR = v->asUint(1);
+
+        if (const auto* v = patch.find("destEndpointId")) {
+            const std::wstring nextDest = v->asWide();
+            if (nextDest != e.config.destEndpointId) {
+                pushUndoLocked("Change destination");
+                e.config.destEndpointId = nextDest;
+                for (const auto& ep : cachedOutputs) {
+                    if (ep.id == e.config.destEndpointId) { e.config.destName = ep.name; break; }
+                }
+                // Connection-scoped feed replacement: fade out old feed, allocate fresh feed for new DestNode!
+                oldRetiringFeed = e.feed;
+                if (oldRetiringFeed) oldRetiringFeed->retiring.store(true, std::memory_order_release);
+                auto freshFeed = std::make_shared<RouteFeed>();
+                freshFeed->routeId = e.config.id;
+                freshFeed->smoothedFaderLinear = dbToLinear(e.config.gainDb);
+                e.feed = std::move(freshFeed);
+                destChanged = true;
+                topologyChanged = true;
+            }
+        }
+
+        if (e.feed && !destChanged) {
             e.feed->gainDb.store(e.config.gainDb, std::memory_order_relaxed);
             e.feed->muted.store(e.config.muted, std::memory_order_relaxed);
             e.feed->solo.store(e.config.solo, std::memory_order_relaxed);
             e.feed->swapLR.store(e.config.swapLR, std::memory_order_relaxed);
             e.feed->mono.store(e.config.mono, std::memory_order_relaxed);
             e.feed->enabled.store(e.config.enabled, std::memory_order_relaxed);
-            e.feed->destChL.store(e.config.destChL, std::memory_order_relaxed);
-            e.feed->destChR.store(e.config.destChR, std::memory_order_relaxed);
+            e.feed->packedSrcCh.store(packChannels(e.config.srcChL, e.config.srcChR), std::memory_order_relaxed);
+            e.feed->inputMode.store(static_cast<int>(e.config.inputMode), std::memory_order_relaxed);
+            e.feed->packedDestCh.store(packChannels(e.config.destChL, e.config.destChR), std::memory_order_relaxed);
         }
-        if (topologyChanged) rebuildGraphLocked();
-        saveStateToDisk();
-        return true;
+
+        if (topologyChanged && !destChanged) rebuildGraphLocked(retireSrc, retireDst);
+        markStateDirtyLocked();
     }
-    return false;
+
+    if (destChanged) {
+        if (oldRetiringFeed) {
+            const ULONGLONG deadline = GetTickCount64() + 25;
+            while (!oldRetiringFeed->retiredFadeDone.load(std::memory_order_acquire) && GetTickCount64() < deadline) {
+                Sleep(3);
+            }
+        }
+        std::lock_guard lock(mutex);
+        rebuildGraphLocked(retireSrc, retireDst);
+    }
+
+    retireSrc.clear();
+    retireDst.clear();
+    return true;
 }
 
 void RoutingEngine::clearAllRoutes() {
-    std::lock_guard lock(mutex);
-    routes.clear();
-    rebuildGraphLocked();
-    saveStateToDisk();
+    std::vector<std::shared_ptr<SourceNode>> retireSrc;
+    std::vector<std::shared_ptr<DestNode>> retireDst;
+    {
+        std::lock_guard lock(mutex);
+        if (routes.empty()) return;
+        pushUndoLocked("Clear all routes");
+        routes.clear();
+        activeSceneSlot = 0;
+        sceneModified = false;
+        rebuildGraphLocked(retireSrc, retireDst);
+        markStateDirtyLocked();
+    }
+    retireSrc.clear();
+    retireDst.clear();
+}
+
+bool RoutingEngine::undo() {
+    std::vector<std::shared_ptr<SourceNode>> retireSrc;
+    std::vector<std::shared_ptr<DestNode>> retireDst;
+    {
+        std::lock_guard lock(mutex);
+        if (undoStack.empty()) return false;
+        UndoFrame prev = std::move(undoStack.back());
+        undoStack.pop_back();
+        routes.clear();
+        activeSceneSlot = prev.activeSceneSlot;
+        sceneModified = (activeSceneSlot > 0);
+        advanceIdFloorLocked(prev.routes);
+        for (auto& cfg : prev.routes) {
+            auto feed = std::make_shared<RouteFeed>();
+            feed->routeId = cfg.id;
+            feed->smoothedFaderLinear = dbToLinear(cfg.gainDb);
+            RouteEntry entry;
+            entry.config = std::move(cfg);
+            entry.feed = std::move(feed);
+            routes.push_back(std::move(entry));
+        }
+        rebuildGraphLocked(retireSrc, retireDst);
+        markStateDirtyLocked();
+    }
+    retireSrc.clear();
+    retireDst.clear();
+    notifyTopologyChanged();
+    return true;
 }
 
 void RoutingEngine::setPanicMute(bool muted) {
@@ -1064,28 +1605,49 @@ void RoutingEngine::clearClips() {
     for (auto& e : routes) {
         if (e.feed) e.feed->clipped.store(false, std::memory_order_relaxed);
     }
+    for (auto& [k, dn] : destNodes) {
+        dn->busClipped.store(false, std::memory_order_relaxed);
+    }
 }
 
-bool RoutingEngine::setOriginalAppMute(const std::string& routeId, bool mute) {
-    DWORD pid = 0;
+void RoutingEngine::setRestoreOnLaunch(bool enabled) {
+    std::lock_guard lock(mutex);
+    restoreOnLaunch.store(enabled, std::memory_order_relaxed);
+    markStateDirtyLocked();
+}
+
+// Honest rescue helper: ONLY unmutes an app in Windows Mixer when the user explicitly clicks
+// "Unmute App in Windows" after seeing our Process-Loopback-muted warning.
+bool RoutingEngine::unmuteAppInWindows(const std::string& routeId) {
+    std::vector<DWORD> pids;
     std::wstring epId;
     {
         std::lock_guard lock(mutex);
         for (const auto& e : routes) {
             if (e.config.id == routeId && e.config.sourceKind == SourceKind::App) {
-                pid = e.config.sourcePid;
                 epId = e.originalEndpointId;
+                const std::wstring wantKey = !e.config.sourceIdentityKey.empty()
+                    ? e.config.sourceIdentityKey : toLowerW(e.config.sourceExe);
+                for (const auto& s : cachedSessions) {
+                    if (s.pid == e.config.sourcePid || s.rootPid == e.config.sourcePid ||
+                        (!wantKey.empty() && s.identityKey == wantKey)) {
+                        pids.push_back(s.pid);
+                    }
+                }
                 break;
             }
         }
     }
-    if (!pid) return false;
+    if (pids.empty()) return false;
     try {
         const Apartment apartment;
         auto enumerator = makeEnumerator();
-        const bool ok = setSessionMute(enumerator.Get(), pid, epId, mute);
+        bool any = false;
+        for (DWORD p : pids) {
+            if (setSessionMute(enumerator.Get(), p, epId, false)) any = true;
+        }
         notifyTopologyChanged();
-        return ok;
+        return any;
     } catch (...) {
         return false;
     }
@@ -1093,66 +1655,153 @@ bool RoutingEngine::setOriginalAppMute(const std::string& routeId, bool mute) {
 
 void RoutingEngine::saveSnapshot(int slot, const std::string& name) {
     if (slot < 1 || slot > static_cast<int>(snapshots.size())) return;
-    std::lock_guard lock(mutex);
-    auto& s = snapshots[static_cast<std::size_t>(slot - 1)];
-    s.populated = true;
-    if (!name.empty()) s.name = name;
-    s.routes.clear();
-    for (const auto& e : routes) s.routes.push_back(e.config);
-    saveStateToDisk();
+    {
+        std::lock_guard lock(mutex);
+        auto& s = snapshots[static_cast<std::size_t>(slot - 1)];
+        s.populated = true;
+        if (!name.empty()) s.name = name;
+        s.routes.clear();
+        for (const auto& e : routes) s.routes.push_back(e.config);
+        activeSceneSlot = slot;
+        sceneModified = false;
+        markStateDirtyLocked();
+    }
+    flushStateNow(); // Explicit scene save commits immediately!
 }
 
 bool RoutingEngine::recallSnapshot(int slot) {
     if (slot < 1 || slot > static_cast<int>(snapshots.size())) return false;
-    std::lock_guard lock(mutex);
-    const auto& s = snapshots[static_cast<std::size_t>(slot - 1)];
-    if (!s.populated) return false;
-    routes.clear();
-    for (auto cfg : s.routes) {
-        // Re-resolve live PID by exeName if app restarted
-        if (cfg.sourceKind == SourceKind::App && !cfg.sourceExe.empty()) {
-            DWORD matchedPid = 0;
-            for (const auto& sess : cachedSessions) {
-                if (equalsIgnoreCase(sess.app, cfg.sourceExe)) {
-                    matchedPid = sess.pid;
-                    cfg.sourceName = sess.displayName;
-                    break;
-                }
+    std::vector<std::shared_ptr<SourceNode>> retireSrc;
+    std::vector<std::shared_ptr<DestNode>> retireDst;
+    {
+        std::lock_guard lock(mutex);
+        const auto& s = snapshots[static_cast<std::size_t>(slot - 1)];
+        if (!s.populated) return false;
+        pushUndoLocked("Recall " + s.name);
+        routes.clear();
+
+        std::unordered_set<std::string> usedIds;
+        advanceIdFloorLocked(s.routes);
+        for (auto cfg : s.routes) {
+            if (cfg.id.empty() || !usedIds.insert(cfg.id).second) {
+                cfg.id = "r-" + std::to_string(nextRouteSeq.fetch_add(1));
+                usedIds.insert(cfg.id);
             }
-            cfg.sourcePid = matchedPid;
+            if (cfg.sourceKind == SourceKind::App) {
+                DWORD matchedPid = 0;
+                const std::wstring wantKey = !cfg.sourceIdentityKey.empty()
+                    ? cfg.sourceIdentityKey : toLowerW(cfg.sourceExe);
+                for (const auto& g : cachedApps) {
+                    if (g.identityKey == wantKey || toLowerW(g.exe) == toLowerW(cfg.sourceExe)) {
+                        matchedPid = g.rootPid;
+                        cfg.sourceName = g.name;
+                        cfg.sourceIdentityKey = g.identityKey;
+                        break;
+                    }
+                }
+                cfg.sourcePid = matchedPid;
+            }
+            auto feed = std::make_shared<RouteFeed>();
+            feed->routeId = cfg.id;
+            feed->smoothedFaderLinear = dbToLinear(cfg.gainDb);
+            RouteEntry entry;
+            entry.config = std::move(cfg);
+            entry.feed = std::move(feed);
+            routes.push_back(std::move(entry));
         }
-        auto feed = std::make_shared<RouteFeed>();
-        feed->routeId = cfg.id;
-        RouteEntry entry;
-        entry.config = std::move(cfg);
-        entry.feed = std::move(feed);
-        routes.push_back(std::move(entry));
+        activeSceneSlot = slot;
+        sceneModified = false;
+        rebuildGraphLocked(retireSrc, retireDst);
+        markStateDirtyLocked();
     }
-    rebuildGraphLocked();
-    saveStateToDisk();
+    retireSrc.clear();
+    retireDst.clear();
     notifyTopologyChanged();
     return true;
 }
 
 void RoutingEngine::clearSnapshot(int slot) {
     if (slot < 1 || slot > static_cast<int>(snapshots.size())) return;
-    std::lock_guard lock(mutex);
-    auto& s = snapshots[static_cast<std::size_t>(slot - 1)];
-    s.populated = false;
-    s.routes.clear();
-    s.name = "Scene " + std::to_string(slot);
-    saveStateToDisk();
+    {
+        std::lock_guard lock(mutex);
+        auto& s = snapshots[static_cast<std::size_t>(slot - 1)];
+        s.populated = false;
+        s.routes.clear();
+        s.name = "Scene " + std::to_string(slot);
+        if (activeSceneSlot == slot) { activeSceneSlot = 0; sceneModified = false; }
+        markStateDirtyLocked();
+    }
+    flushStateNow();
 }
 
 const char* RoutingEngine::stateToString(RouteState s) {
     switch (s) {
     case RouteState::Running: return "running";
+    case RouteState::NoSignal: return "no_signal";
     case RouteState::Muted: return "muted";
+    case RouteState::SoloSuppressed: return "solo_suppressed";
     case RouteState::WaitingForOutput: return "waiting_output";
     case RouteState::WaitingForApp: return "waiting_app";
+    case RouteState::ChannelUnavailable: return "channel_unavailable";
+    case RouteState::Retrying: return "retrying";
     case RouteState::Error: return "error";
     default: return "idle";
     }
+}
+
+const char* RoutingEngine::inputModeToString(InputChannelMode m) {
+    switch (m) {
+    case InputChannelMode::MonoLeft: return "mono_l";
+    case InputChannelMode::MonoRight: return "mono_r";
+    default: return "stereo";
+    }
+}
+
+InputChannelMode RoutingEngine::inputModeFromString(const std::string& s) {
+    if (s == "mono_l") return InputChannelMode::MonoLeft;
+    if (s == "mono_r") return InputChannelMode::MonoRight;
+    return InputChannelMode::StereoPair;
+}
+
+bool RoutingEngine::isRouteRunning(const std::string& id) const {
+    std::lock_guard lock(mutex);
+    for (const auto& e : routes) {
+        if (e.config.id != id) continue;
+        const std::string sKey = e.config.sourceKind == SourceKind::App
+            ? ("app:" + std::to_string(e.config.sourcePid))
+            : e.config.sourceKind == SourceKind::SystemAudio
+                ? "sys:all"
+                : ("cap:" + toUtf8(e.config.sourceEndpointId));
+        auto sn = sourceNodes.find(sKey);
+        auto dn = destNodes.find(e.config.destEndpointId);
+        if (sn == sourceNodes.end() || dn == destNodes.end()) return false;
+        return static_cast<RouteState>(sn->second->nodeState.load(std::memory_order_acquire)) == RouteState::Running &&
+            static_cast<RouteState>(dn->second->nodeState.load(std::memory_order_acquire)) == RouteState::Running;
+    }
+    return false;
+}
+
+bool RoutingEngine::hasRouteError(const std::string& id, std::wstring& outReason) const {
+    std::lock_guard lock(mutex);
+    for (const auto& e : routes) {
+        if (e.config.id != id) continue;
+        const std::string sKey = e.config.sourceKind == SourceKind::App
+            ? ("app:" + std::to_string(e.config.sourcePid))
+            : e.config.sourceKind == SourceKind::SystemAudio
+                ? "sys:all"
+                : ("cap:" + toUtf8(e.config.sourceEndpointId));
+        if (auto sn = sourceNodes.find(sKey); sn != sourceNodes.end() &&
+            static_cast<RouteState>(sn->second->nodeState.load(std::memory_order_acquire)) == RouteState::Error) {
+            outReason = sn->second->getNodeReason();
+            return true;
+        }
+        if (auto dn = destNodes.find(e.config.destEndpointId); dn != destNodes.end() &&
+            static_cast<RouteState>(dn->second->nodeState.load(std::memory_order_acquire)) == RouteState::Error) {
+            outReason = dn->second->getNodeReason();
+            return true;
+        }
+    }
+    return false;
 }
 
 std::string RoutingEngine::getAppIconDataUrl(const std::wstring& exePath) {
@@ -1193,125 +1842,211 @@ std::string RoutingEngine::getAppIconDataUrl(const std::wstring& exePath) {
     return result;
 }
 
-Json RoutingEngine::getFullStateJson() {
-    std::vector<Session> sessionsCopy;
-    std::vector<Endpoint> outputsCopy;
-    std::vector<Endpoint> inputsCopy;
-    Json routesArr = Json::array();
-    Json snapsArr = Json::array();
+void RoutingEngine::resetIconDelivery() {
+    std::lock_guard lock(iconMutex);
+    deliveredIcons.clear();
+}
 
+Json RoutingEngine::takePendingIconsJson() {
+    std::vector<std::wstring> paths;
     {
         std::lock_guard lock(mutex);
-        sessionsCopy = cachedSessions;
-        outputsCopy = cachedOutputs;
-        inputsCopy = cachedInputs;
-
-        for (const auto& e : routes) {
-            Json r = routeConfigToJson(e.config);
-            RouteState effective = RouteState::Idle;
-            std::wstring reason;
-            unsigned sr = engineSampleRate;
-            unsigned buf = 0;
-            float lat = 0.0f;
-            unsigned underruns = 0, overruns = 0, disc = 0;
-            bool clipped = false;
-
-            if (e.feed) {
-                const auto ss = static_cast<RouteState>(e.feed->sourceState.load(std::memory_order_acquire));
-                const auto ds = static_cast<RouteState>(e.feed->destState.load(std::memory_order_acquire));
-                sr = e.feed->sampleRate.load(std::memory_order_relaxed);
-                buf = e.feed->bufferFrames.load(std::memory_order_relaxed);
-                lat = e.feed->latencyMs.load(std::memory_order_relaxed);
-                underruns = e.feed->underruns.load(std::memory_order_relaxed);
-                overruns = e.feed->overruns.load(std::memory_order_relaxed);
-                disc = e.feed->discontinuities.load(std::memory_order_relaxed);
-                clipped = e.feed->clipped.load(std::memory_order_relaxed);
-
-                std::lock_guard rlock(e.feed->reasonMutex);
-                if (!e.config.enabled) { effective = RouteState::Idle; reason = L"Paused"; }
-                else if (ss == RouteState::Error) { effective = RouteState::Error; reason = e.feed->sourceReason; }
-                else if (ds == RouteState::Error) { effective = RouteState::Error; reason = e.feed->destReason; }
-                else if (ss == RouteState::WaitingForApp) { effective = RouteState::WaitingForApp; reason = e.feed->sourceReason; }
-                else if (ds == RouteState::WaitingForOutput) { effective = RouteState::WaitingForOutput; reason = e.feed->destReason; }
-                else if (ss == RouteState::WaitingForOutput) { effective = RouteState::WaitingForOutput; reason = e.feed->sourceReason; }
-                else if (panicMute.load(std::memory_order_relaxed) || e.config.muted) { effective = RouteState::Muted; reason = panicMute.load() ? L"Global Safe Mute active" : L"Route muted"; }
-                else if (ss == RouteState::Running && ds == RouteState::Running) { effective = RouteState::Running; reason = e.feed->destReason; }
-                else { effective = RouteState::Idle; reason = L"Initializing…"; }
-            }
-
-            r["state"] = stateToString(effective);
-            r["reason"] = reason;
-            r["sampleRate"] = sr;
-            r["bufferFrames"] = buf;
-            r["latencyMs"] = lat;
-            r["underruns"] = underruns;
-            r["overruns"] = overruns;
-            r["discontinuities"] = disc;
-            r["clipped"] = clipped;
-            r["doubleMonitoring"] = e.doubleMonitoringSameEndpoint;
-            r["originalActive"] = e.originalActive;
-            r["originalMuted"] = e.originalMuted;
-            r["originalEndpointId"] = e.originalEndpointId;
-            r["originalEndpointName"] = e.originalEndpointName;
-            routesArr.push(std::move(r));
-        }
-
-        for (const auto& s : snapshots) {
-            Json sj = Json::object();
-            sj["slot"] = s.slot;
-            sj["name"] = s.name;
-            sj["populated"] = s.populated;
-            sj["routeCount"] = static_cast<unsigned>(s.routes.size());
-            snapsArr.push(std::move(sj));
+        for (const auto& g : cachedApps) {
+            if (!g.exePath.empty()) paths.push_back(g.exePath);
         }
     }
+    Json batch = Json::object();
+    bool any = false;
+    for (const auto& p : paths) {
+        bool already = false;
+        {
+            std::lock_guard lock(iconMutex);
+            already = (deliveredIcons.find(p) != deliveredIcons.end());
+        }
+        if (already) continue;
+        const std::string dataUrl = getAppIconDataUrl(p);
+        {
+            std::lock_guard lock(iconMutex);
+            deliveredIcons.insert(p);
+        }
+        if (!dataUrl.empty()) {
+            batch[toUtf8(p)] = dataUrl;
+            any = true;
+        }
+    }
+    return any ? batch : Json(nullptr);
+}
 
-    // Deduplicate apps by PID for display, keeping best session metadata
+Json RoutingEngine::getFullStateJson() {
+    std::lock_guard lock(mutex);
+    Json routesArr = Json::array();
+    bool globalMmcss = false;
+
+    for (const auto& e : routes) {
+        Json r = routeConfigToJson(e.config);
+
+        const std::string sKey = e.config.sourceKind == SourceKind::App
+            ? ("app:" + std::to_string(e.config.sourcePid))
+            : e.config.sourceKind == SourceKind::SystemAudio
+                ? "sys:all"
+                : ("cap:" + toUtf8(e.config.sourceEndpointId));
+
+        auto snIt = sourceNodes.find(sKey);
+        auto dnIt = destNodes.find(e.config.destEndpointId);
+
+        RouteState srcState = RouteState::Idle;
+        std::wstring srcReason;
+        if (e.config.sourceKind == SourceKind::App && e.config.sourcePid == 0) {
+            srcState = RouteState::WaitingForApp;
+            srcReason = L"Waiting for " + e.config.sourceName + L" to launch.";
+        } else if (snIt != sourceNodes.end()) {
+            srcState = static_cast<RouteState>(snIt->second->nodeState.load(std::memory_order_acquire));
+            srcReason = snIt->second->getNodeReason();
+            if (snIt->second->mmcssActive.load(std::memory_order_relaxed)) globalMmcss = true;
+        }
+
+        RouteState dstState = RouteState::Idle;
+        std::wstring dstReason;
+        unsigned sr = engineSampleRate;
+        unsigned buf = 0;
+        float streamLatMs = 0.0f;
+        bool destAnySolo = false;
+        if (dnIt != destNodes.end()) {
+            dstState = static_cast<RouteState>(dnIt->second->nodeState.load(std::memory_order_acquire));
+            dstReason = dnIt->second->getNodeReason();
+            sr = dnIt->second->streamRate.load(std::memory_order_relaxed);
+            buf = dnIt->second->bufferFrames.load(std::memory_order_relaxed);
+            streamLatMs = dnIt->second->streamLatencyMs.load(std::memory_order_relaxed);
+            destAnySolo = dnIt->second->anySolo.load(std::memory_order_acquire);
+            if (dnIt->second->mmcssActive.load(std::memory_order_relaxed)) globalMmcss = true;
+        }
+
+        const bool chBad = e.feed && e.feed->channelUnavailable.load(std::memory_order_relaxed);
+        const bool starved = e.feed && e.feed->sourceStarved.load(std::memory_order_relaxed);
+        const unsigned fillFrames = e.feed ? e.feed->measuredFillFrames.load(std::memory_order_relaxed) : 0;
+        const float estLatMs = sr > 0
+            ? (static_cast<float>(fillFrames + buf) * 1000.0f / static_cast<float>(sr)) + streamLatMs
+            : 0.0f;
+
+        RouteState effective = RouteState::Idle;
+        std::wstring reason;
+        if (!e.config.enabled) { effective = RouteState::Idle; reason = L"Paused by operator"; }
+        else if (srcState == RouteState::Error) { effective = RouteState::Error; reason = srcReason; }
+        else if (dstState == RouteState::Error) { effective = RouteState::Error; reason = dstReason; }
+        else if (srcState == RouteState::WaitingForApp) { effective = RouteState::WaitingForApp; reason = srcReason; }
+        else if (srcState == RouteState::WaitingForOutput) { effective = RouteState::WaitingForOutput; reason = srcReason; }
+        else if (dstState == RouteState::WaitingForOutput) { effective = RouteState::WaitingForOutput; reason = dstReason; }
+        else if (chBad) {
+            effective = RouteState::ChannelUnavailable;
+            reason = L"Channel pair " + std::to_wstring(e.config.destChL + 1) + L"/" +
+                std::to_wstring(e.config.destChR + 1) + L" is unavailable on this output.";
+        }
+        else if (srcState == RouteState::Retrying) { effective = RouteState::Retrying; reason = srcReason; }
+        else if (dstState == RouteState::Retrying) { effective = RouteState::Retrying; reason = dstReason; }
+        else if (panicMute.load(std::memory_order_relaxed)) { effective = RouteState::Muted; reason = L"Global Safe Mute active"; }
+        else if (e.config.muted) {
+            effective = RouteState::Muted;
+            reason = e.config.autoMutedForSafety
+                ? L"Started muted to prevent feedback — unmute when ready"
+                : L"Route muted";
+        }
+        else if (destAnySolo && !e.config.solo) {
+            effective = RouteState::SoloSuppressed;
+            reason = L"Suppressed by another soloed route on " + e.config.destName;
+        }
+        else if (srcState == RouteState::Running && dstState == RouteState::Running) {
+            effective = starved ? RouteState::NoSignal : RouteState::Running;
+            reason = starved ? L"Connected — waiting for audio from source" : dstReason;
+        }
+        else { effective = RouteState::Idle; reason = L"Connecting streams…"; }
+
+        r["state"] = stateToString(effective);
+        r["sourceState"] = stateToString(srcState);
+        r["destState"] = stateToString(dstState);
+        r["reason"] = reason;
+        r["sampleRate"] = sr;
+        r["bufferFrames"] = buf;
+        r["measuredFillFrames"] = fillFrames;
+        r["latencyMs"] = estLatMs;
+        r["underruns"] = e.feed ? e.feed->underruns.load(std::memory_order_relaxed) : 0u;
+        r["overruns"] = e.feed ? e.feed->overruns.load(std::memory_order_relaxed) : 0u;
+        r["hardResets"] = e.feed ? e.feed->hardResets.load(std::memory_order_relaxed) : 0u;
+        r["discontinuities"] = e.feed ? e.feed->discontinuities.load(std::memory_order_relaxed) : 0u;
+        r["driftPpm"] = e.feed ? e.feed->driftPpm.load(std::memory_order_relaxed) : 0.0f;
+        r["clipped"] = e.feed ? e.feed->clipped.load(std::memory_order_relaxed) : false;
+        r["doubleMonitoring"] = e.doubleMonitoringSameEndpoint;
+        r["originalActive"] = e.originalActive;
+        r["originalMuted"] = e.originalMuted;
+        r["originalEndpointId"] = e.originalEndpointId;
+        r["originalEndpointName"] = e.originalEndpointName;
+        routesArr.push(std::move(r));
+    }
+
+    Json snapsArr = Json::array();
+    for (const auto& s : snapshots) {
+        Json sj = Json::object();
+        sj["slot"] = s.slot;
+        sj["name"] = s.name;
+        sj["populated"] = s.populated;
+        sj["routeCount"] = static_cast<unsigned>(s.routes.size());
+        snapsArr.push(std::move(sj));
+    }
+
+    // Grouped apps — NO `peak` or base64 `icon` here (zero 400 ms state churn!)
     Json appsArr = Json::array();
-    std::vector<DWORD> seenPids;
-    for (const auto& s : sessionsCopy) {
-        if (std::find(seenPids.begin(), seenPids.end(), s.pid) != seenPids.end()) continue;
-        seenPids.push_back(s.pid);
+    for (const auto& g : cachedApps) {
         Json a = Json::object();
-        a["pid"] = s.pid;
-        a["exe"] = s.app;
-        a["name"] = s.displayName;
-        a["endpoint"] = s.endpoint;
-        a["endpointId"] = s.endpointId;
-        a["active"] = s.active;
-        a["muted"] = s.muted;
-        a["volume"] = s.volume;
-        a["peak"] = s.peak;
-        a["icon"] = getAppIconDataUrl(s.exePath);
+        a["pid"] = g.rootPid;
+        a["exe"] = g.exe;
+        a["exePath"] = g.exePath;
+        a["identityKey"] = g.identityKey;
+        a["name"] = g.name;
+        a["endpoint"] = g.endpoint;
+        a["endpointId"] = g.endpointId;
+        a["active"] = g.active;
+        a["muted"] = g.muted;
+        a["streamCount"] = g.streamCount;
         appsArr.push(std::move(a));
     }
 
     Json outsArr = Json::array();
-    for (const auto& ep : outputsCopy) {
+    for (const auto& ep : cachedOutputs) {
         Json o = Json::object();
         o["id"] = ep.id;
         o["name"] = ep.name;
         o["channels"] = ep.channels;
         o["sampleRate"] = ep.sampleRate;
         o["isDefault"] = ep.isDefault;
+        o["isVirtual"] = ep.isVirtual;
+        auto dn = destNodes.find(ep.id);
+        o["busClipped"] = (dn != destNodes.end()) ? dn->second->busClipped.load(std::memory_order_relaxed) : false;
+        o["anySolo"] = (dn != destNodes.end()) ? dn->second->anySolo.load(std::memory_order_acquire) : false;
         outsArr.push(std::move(o));
     }
 
     Json insArr = Json::array();
-    for (const auto& ep : inputsCopy) {
+    for (const auto& ep : cachedInputs) {
         Json i = Json::object();
         i["id"] = ep.id;
         i["name"] = ep.name;
         i["channels"] = ep.channels;
         i["sampleRate"] = ep.sampleRate;
         i["isDefault"] = ep.isDefault;
+        i["isVirtual"] = ep.isVirtual;
         insArr.push(std::move(i));
     }
 
     Json root = Json::object();
+    root["revision"] = static_cast<double>(graphRevision.load(std::memory_order_relaxed));
     root["panicMute"] = panicMute.load(std::memory_order_relaxed);
-    root["anySolo"] = anySolo.load(std::memory_order_relaxed);
+    root["restoreOnLaunch"] = restoreOnLaunch.load(std::memory_order_relaxed);
+    root["canUndo"] = !undoStack.empty();
+    root["undoLabel"] = undoStack.empty() ? "" : undoStack.back().label;
+    root["activeSceneSlot"] = activeSceneSlot;
+    root["sceneModified"] = sceneModified;
+    root["mmcssActive"] = globalMmcss;
     root["engineSampleRate"] = engineSampleRate;
+    root["saveError"] = lastSaveError;
     root["apps"] = std::move(appsArr);
     root["inputs"] = std::move(insArr);
     root["outputs"] = std::move(outsArr);
@@ -1335,6 +2070,8 @@ Json RoutingEngine::getMetersJson() {
         m.push(out.rmsL);
         m.push(out.rmsR);
         m.push(e.feed->clipped.load(std::memory_order_relaxed));
+        m.push(in.rmsL);
+        m.push(in.rmsR);
         routeMeters[e.config.id] = std::move(m);
     }
 
@@ -1344,15 +2081,19 @@ Json RoutingEngine::getMetersJson() {
         Json m = Json::array();
         m.push(d.peakL);
         m.push(d.peakR);
+        m.push(d.rmsL);
+        m.push(d.rmsR);
+        m.push(node->busClipped.load(std::memory_order_relaxed));
         destMeters[toUtf8(id)] = std::move(m);
     }
 
     Json appPeaks = Json::object();
-    for (const auto& s : cachedSessions) {
-        appPeaks[std::to_string(s.pid)] = s.peak;
+    for (const auto& g : cachedApps) {
+        appPeaks[std::to_string(g.rootPid)] = g.peak;
     }
 
     Json root = Json::object();
+    root["ts"] = static_cast<double>(GetTickCount64());
     root["routes"] = std::move(routeMeters);
     root["dests"] = std::move(destMeters);
     root["apps"] = std::move(appPeaks);
@@ -1360,11 +2101,17 @@ Json RoutingEngine::getMetersJson() {
 }
 
 std::wstring RoutingEngine::stateFilePath() const {
-    PWSTR appData = nullptr;
+    if (!options.statePathOverride.empty()) {
+        std::filesystem::path p(options.statePathOverride);
+        std::error_code ec;
+        if (p.has_parent_path()) std::filesystem::create_directories(p.parent_path(), ec);
+        return options.statePathOverride;
+    }
+    PWSTR localAppData = nullptr;
     std::wstring dir;
-    if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_RoamingAppData, 0, nullptr, &appData)) && appData) {
-        dir = std::wstring(appData) + L"\\PatchRibbon";
-        CoTaskMemFree(appData);
+    if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_LocalAppData, 0, nullptr, &localAppData)) && localAppData) {
+        dir = std::wstring(localAppData) + L"\\PatchRibbon";
+        CoTaskMemFree(localAppData);
     } else {
         dir = L".";
     }
@@ -1373,13 +2120,70 @@ std::wstring RoutingEngine::stateFilePath() const {
     return dir + L"\\state.json";
 }
 
-void RoutingEngine::saveStateToDisk() {
-    try {
-        Json root = Json::object();
+void RoutingEngine::writeStateSnapshot(const Json& doc) {
+    if (!options.persistState && options.statePathOverride.empty()) return;
+    const std::wstring targetPath = stateFilePath();
+    const std::wstring tmpPath = targetPath + L".tmp";
+    const std::wstring bakPath = targetPath + L".bak";
+    const std::string payload = doc.dump();
+
+    Handle file(CreateFileW(tmpPath.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
+        FILE_ATTRIBUTE_NORMAL | FILE_FLAG_WRITE_THROUGH, nullptr));
+    if (!file || file.get() == INVALID_HANDLE_VALUE) {
+        std::lock_guard lock(mutex);
+        lastSaveError = L"Could not create temporary state file.";
+        return;
+    }
+    DWORD written = 0;
+    const BOOL okWrite = WriteFile(file.get(), payload.data(), static_cast<DWORD>(payload.size()), &written, nullptr);
+    const BOOL okFlush = okWrite && FlushFileBuffers(file.get());
+    file.reset();
+
+    if (!okWrite || !okFlush || written != payload.size()) {
+        DeleteFileW(tmpPath.c_str());
+        std::lock_guard lock(mutex);
+        lastSaveError = L"Failed writing Patch Ribbon state file.";
+        return;
+    }
+
+    // Atomic swap via ReplaceFileW (retains .bak), falling back to MoveFileExW on first run
+    bool swapped = false;
+    for (int attempt = 0; attempt < 3 && !swapped; ++attempt) {
+        if (GetFileAttributesW(targetPath.c_str()) != INVALID_FILE_ATTRIBUTES) {
+            if (ReplaceFileW(targetPath.c_str(), tmpPath.c_str(), bakPath.c_str(),
+                REPLACEFILE_IGNORE_MERGE_ERRORS, nullptr, nullptr)) {
+                swapped = true;
+                break;
+            }
+        }
+        if (MoveFileExW(tmpPath.c_str(), targetPath.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+            swapped = true;
+            break;
+        }
+        Sleep(25);
+    }
+
+    std::lock_guard lock(mutex);
+    if (!swapped) {
+        DeleteFileW(tmpPath.c_str());
+        lastSaveError = L"Failed committing Patch Ribbon state file.";
+    } else {
+        lastSaveError.clear();
+    }
+}
+
+void RoutingEngine::flushStateNow() {
+    if (!options.persistState && options.statePathOverride.empty()) return;
+    Json doc = Json::object();
+    {
+        std::lock_guard lock(mutex);
+        stateDirty = false;
+        stateDirtySince = 0;
+        doc["version"] = 2;
+        doc["restoreOnLaunch"] = restoreOnLaunch.load(std::memory_order_relaxed);
         Json rArr = Json::array();
         for (const auto& e : routes) rArr.push(routeConfigToJson(e.config));
-        root["routes"] = std::move(rArr);
-
+        doc["routes"] = std::move(rArr);
         Json sArr = Json::array();
         for (const auto& s : snapshots) {
             Json sj = Json::object();
@@ -1391,23 +2195,50 @@ void RoutingEngine::saveStateToDisk() {
             sj["routes"] = std::move(sr);
             sArr.push(std::move(sj));
         }
-        root["snapshots"] = std::move(sArr);
-
-        const auto path = stateFilePath();
-        std::ofstream out(std::filesystem::path(path), std::ios::binary | std::ios::trunc);
-        if (out) out << root.dump();
-    } catch (...) {
+        doc["snapshots"] = std::move(sArr);
     }
+    writeStateSnapshot(doc);
 }
 
 void RoutingEngine::loadStateFromDisk() {
-    try {
-        const auto path = stateFilePath();
-        std::ifstream in(std::filesystem::path(path), std::ios::binary);
-        if (!in) return;
-        std::string content((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
-        if (content.empty()) return;
-        Json root = Json::parse(content);
+    auto tryLoadFile = [](const std::wstring& path, Json& out) -> bool {
+        try {
+            std::ifstream in(std::filesystem::path(path), std::ios::binary);
+            if (!in) return false;
+            std::string content((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+            if (content.empty()) return false;
+            out = Json::parse(content);
+            return out.isObject();
+        } catch (...) {
+            return false;
+        }
+    };
+
+    const std::wstring primary = stateFilePath();
+    const std::wstring backup = primary + L".bak";
+    Json root;
+    bool loaded = tryLoadFile(primary, root);
+    if (!loaded) {
+        loaded = tryLoadFile(backup, root);
+    }
+    if (!loaded && options.statePathOverride.empty()) {
+        // One-time migration from older Roaming AppData location if present
+        PWSTR roaming = nullptr;
+        if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_RoamingAppData, 0, nullptr, &roaming)) && roaming) {
+            const std::wstring legacy = std::wstring(roaming) + L"\\PatchRibbon\\state.json";
+            CoTaskMemFree(roaming);
+            loaded = tryLoadFile(legacy, root);
+        }
+    }
+    if (!loaded) return;
+
+    std::vector<std::shared_ptr<SourceNode>> retireSrc;
+    std::vector<std::shared_ptr<DestNode>> retireDst;
+    {
+        std::lock_guard lock(mutex);
+        if (const auto* rl = root.find("restoreOnLaunch")) {
+            restoreOnLaunch.store(rl->asBool(true), std::memory_order_relaxed);
+        }
         if (const auto* sArr = root.find("snapshots"); sArr && sArr->isArray()) {
             for (const auto& sj : sArr->arr()) {
                 const int slot = sj.find("slot") ? sj.find("slot")->asInt(0) : 0;
@@ -1418,13 +2249,47 @@ void RoutingEngine::loadStateFromDisk() {
                 dst.routes.clear();
                 if (const auto* sr = sj.find("routes"); sr && sr->isArray()) {
                     for (const auto& rj : sr->arr()) dst.routes.push_back(routeConfigFromJson(rj));
+                    advanceIdFloorLocked(dst.routes);
                 }
             }
         }
-        // Start clean on boot (don't unexpectedly start routing audio on launch),
-        // while keeping all saved snapshots immediately ready for 1-click recall!
-    } catch (...) {
+        if (restoreOnLaunch.load(std::memory_order_relaxed)) {
+            if (const auto* rArr = root.find("routes"); rArr && rArr->isArray() && !rArr->arr().empty()) {
+                std::vector<RouteConfig> loadedRoutes;
+                for (const auto& rj : rArr->arr()) loadedRoutes.push_back(routeConfigFromJson(rj));
+                advanceIdFloorLocked(loadedRoutes);
+                std::unordered_set<std::string> seenIds;
+                for (auto& cfg : loadedRoutes) {
+                    if (cfg.sourceKind == SourceKind::App &&
+                        cfg.sourceName.empty() && cfg.sourceExe.empty() && cfg.sourceIdentityKey.empty()) {
+                        continue; // Skip unidentifiable orphan routes from legacy CLI sessions
+                    }
+                    if (cfg.sourceKind == SourceKind::App && cfg.sourceName.empty()) {
+                        cfg.sourceName = !cfg.sourceExe.empty() ? cfg.sourceExe : L"Unknown App";
+                    }
+                    if (cfg.id.empty() || !seenIds.insert(cfg.id).second) {
+                        cfg.id = "r-" + std::to_string(nextRouteSeq.fetch_add(1));
+                        seenIds.insert(cfg.id);
+                    }
+                    if (cfg.sourceKind == SourceKind::App) cfg.sourcePid = 0; // Re-resolved live on first control tick
+                    auto feed = std::make_shared<RouteFeed>();
+                    feed->routeId = cfg.id;
+                    feed->smoothedFaderLinear = dbToLinear(cfg.gainDb);
+                    RouteEntry entry;
+                    entry.config = std::move(cfg);
+                    entry.feed = std::move(feed);
+                    routes.push_back(std::move(entry));
+                }
+                if (!routes.empty()) {
+                    // Engage Safe Mute on restored launch so speakers never blast unexpectedly!
+                    panicMute.store(true, std::memory_order_release);
+                    rebuildGraphLocked(retireSrc, retireDst);
+                }
+            }
+        }
     }
+    retireSrc.clear();
+    retireDst.clear();
 }
 
 } // namespace patch_ribbon
