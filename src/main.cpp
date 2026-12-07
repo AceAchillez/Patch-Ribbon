@@ -7,7 +7,7 @@
 #include <iostream>
 
 namespace {
-using namespace free_route;
+using namespace patch_ribbon;
 
 HANDLE consoleStop = nullptr;
 BOOL WINAPI onConsoleControl(DWORD signal) {
@@ -30,10 +30,11 @@ void publish(RouteStatus& status, bool final = false) {
 }
 
 void usage() {
-    std::wcout << L"Free Route | Windows stereo routing\n"
-        << L"  free-route outputs\n"
-        << L"  free-route apps\n"
-        << L"  free-route route <app PID> \"<output ID>\" [seconds]\n"
+    std::wcout << L"Patch Ribbon | Windows audio routing\n"
+        << L"  patch-ribbon outputs\n"
+        << L"  patch-ribbon apps\n"
+        << L"  patch-ribbon route <app PID> \"<output ID>\" [seconds]\n"
+        << L"  patch-ribbon engine <app PID> \"<output ID>\" [seconds]\n"
         << L"Press Ctrl+C to stop. The original app playback stays active.\n";
 }
 

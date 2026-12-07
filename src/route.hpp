@@ -6,7 +6,7 @@
 #include <mutex>
 #include <thread>
 
-namespace free_route {
+namespace patch_ribbon {
 struct Peaks {
     void report(Stereo peak);
     Stereo take();

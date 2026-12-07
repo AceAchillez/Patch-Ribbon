@@ -11,7 +11,7 @@
 #include <unordered_map>
 #include <vector>
 
-namespace free_route {
+namespace patch_ribbon {
 
 enum class SourceKind { App, CaptureDevice };
 

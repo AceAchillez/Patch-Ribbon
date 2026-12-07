@@ -7,7 +7,7 @@
 #include <numbers>
 
 namespace {
-using namespace free_route;
+using namespace patch_ribbon;
 constexpr std::array<double, 4> frequencies{557, 911, 1337, 1777};
 constexpr double tau = 2 * std::numbers::pi;
 
@@ -117,7 +117,7 @@ int wmain(int argc, wchar_t* argv[]) {
     try {
         const std::wstring_view command = argc > 1 ? argv[1] : L"";
         if (argc != 4 || (command != L"selected" && command != L"decoy" && command != L"probe")) {
-            std::wcerr << L"Usage: free-route-signal <selected|decoy|probe> \"<output ID>\" <seconds>\n";
+            std::wcerr << L"Usage: patch-ribbon-signal <selected|decoy|probe> \"<output ID>\" <seconds>\n";
             return 2;
         }
         const Apartment apartment;

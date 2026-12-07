@@ -58,13 +58,13 @@ function isolated(window) {
 }
 
 async function verify() {
-    const selected = execute('selected', 'free-route-signal', ['selected', donor, '20']);
-    const decoy = execute('decoy', 'free-route-signal', ['decoy', donor, '20']);
+    const selected = execute('selected', 'patch-ribbon-signal', ['selected', donor, '20']);
+    const decoy = execute('decoy', 'patch-ribbon-signal', ['decoy', donor, '20']);
     await delay(800);
     for (const player of [selected, decoy]) {
         if (!player.child.pid || player.child.exitCode !== null) await completed(player);
     }
-    const apps = execute('apps', 'free-route', ['apps']);
+    const apps = execute('apps', 'patch-ribbon', ['apps']);
     const sessions = await completed(apps);
     for (const player of [selected, decoy]) {
         if (!sessions.split(/\r?\n/).some((line) =>
@@ -73,10 +73,10 @@ async function verify() {
         }
     }
 
-    const donorProbe = execute('donor', 'free-route-signal', ['probe', donor, '9']);
-    const route = execute('route', 'free-route', [mode, String(selected.child.pid), output, '12']);
+    const donorProbe = execute('donor', 'patch-ribbon-signal', ['probe', donor, '9']);
+    const route = execute('route', 'patch-ribbon', [mode, String(selected.child.pid), output, '12']);
     await delay(2000);
-    const outputProbe = execute('output', 'free-route-signal', ['probe', output, '7']);
+    const outputProbe = execute('output', 'patch-ribbon-signal', ['probe', output, '7']);
     const donorWindows = windows(await completed(donorProbe));
     const routeLog = await completed(route);
     const outputWindows = windows(await completed(outputProbe));

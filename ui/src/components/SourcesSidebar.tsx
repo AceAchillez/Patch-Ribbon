@@ -114,7 +114,7 @@ export function SourcesSidebar({
                     draggable
                     onDragStart={(e) => {
                       e.dataTransfer.setData(
-                        'application/x-freeroute-source',
+                        'application/x-patchribbon-source',
                         JSON.stringify({
                           sourceKind: 'app',
                           sourcePid: app.pid,
@@ -185,7 +185,7 @@ export function SourcesSidebar({
                     draggable
                     onDragStart={(e) => {
                       e.dataTransfer.setData(
-                        'application/x-freeroute-source',
+                        'application/x-patchribbon-source',
                         JSON.stringify({
                           sourceKind: 'capture',
                           sourceEndpointId: inp.id,

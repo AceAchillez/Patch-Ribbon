@@ -108,20 +108,27 @@ export function App() {
           <div className="brand">
             <div className="brand-mark" aria-hidden="true">
               <svg width="18" height="18" viewBox="0 0 18 18" fill="none">
-                <circle cx="4" cy="5" r="2.2" fill="#85CED1" />
-                <circle cx="4" cy="13" r="2.2" fill="#A8A399" />
-                <circle cx="14" cy="9" r="2.5" fill="#85CED1" />
                 <path
-                  d="M6.2 5C9.5 5 9.2 9 11.5 9M6.2 13C9.5 13 9.2 9 11.5 9"
-                  stroke="#85CED1"
-                  strokeWidth="1.6"
+                  d="M3 13C6.5 13 6.5 5 10.5 5C12.8 5 13.8 5 15 5"
+                  stroke="#A8A399"
+                  strokeWidth="1.7"
                   strokeLinecap="round"
                 />
+                <path
+                  d="M3 5C6.5 5 6.5 13 10.5 13C12.8 13 13.8 13 15 13"
+                  stroke="#85CED1"
+                  strokeWidth="1.9"
+                  strokeLinecap="round"
+                />
+                <circle cx="3" cy="5" r="2" fill="#85CED1" />
+                <circle cx="3" cy="13" r="1.8" fill="#A8A399" />
+                <circle cx="15" cy="13" r="2" fill="#85CED1" />
+                <circle cx="15" cy="5" r="1.8" fill="#A8A399" />
               </svg>
             </div>
             <div>
-              <div className="brand-name">Free Route</div>
-              <div className="brand-sub">VFD Patchbay</div>
+              <div className="brand-name">Patch Ribbon</div>
+              <div className="brand-sub">Audio Patchbay</div>
             </div>
           </div>
 
@@ -190,7 +197,7 @@ export function App() {
 
           <button
             className={`panic-btn ${state.panicMute ? 'engaged' : ''}`}
-            title="Instant Safe Mute for all Free Route outputs (Alt+M)"
+            title="Instant Safe Mute for all Patch Ribbon outputs (Alt+M)"
             onClick={() => bridge.setPanicMute(!state.panicMute)}
           >
             <ShieldAlert size={14} />

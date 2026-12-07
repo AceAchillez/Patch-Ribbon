@@ -12,7 +12,7 @@
 #include <string_view>
 #include <vector>
 
-namespace free_route {
+namespace patch_ribbon {
 using Microsoft::WRL::ComPtr;
 constexpr unsigned sampleRate = 44100;           // Legacy console/signal test default
 constexpr unsigned engineSampleRate = 48000;     // Native studio rate for multi-route engine

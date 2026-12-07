@@ -16,7 +16,7 @@
 #include <vector>
 
 namespace {
-using namespace free_route;
+using namespace patch_ribbon;
 using Microsoft::WRL::Callback;
 using Microsoft::WRL::ComPtr;
 
@@ -86,18 +86,22 @@ HICON createBrandIcon() {
             }
         }
     };
-    auto drawLine = [&](float x0, float y0, float x1, float y1, std::uint32_t argb) {
-        for (int i = 0; i <= 40; ++i) {
-            const float t = i / 40.0f;
-            drawDot(x0 + (x1 - x0) * t, y0 + (y1 - y0) * t, 1.3f, argb);
+
+    // Draw twin woven Patch Ribbon signal waves across Warm Carbon tile
+    auto drawRibbon = [&](float yStart, float yEnd, float amp, std::uint32_t argb) {
+        for (int i = 0; i <= 60; ++i) {
+            const float t = i / 60.0f;
+            const float x = 7.0f + 18.0f * t;
+            const float y = yStart + (yEnd - yStart) * t + amp * std::sin(t * 3.1415926f);
+            drawDot(x, y, 1.55f, argb);
         }
     };
-
-    drawLine(9.5f, 10.0f, 22.5f, 16.0f, 0xFF85CED1);
-    drawLine(9.5f, 22.0f, 22.5f, 16.0f, 0xFF85CED1);
-    drawDot(9.0f, 10.0f, 3.0f, 0xFF85CED1);
-    drawDot(9.0f, 22.0f, 3.0f, 0xFFA8A399);
-    drawDot(23.0f, 16.0f, 3.4f, 0xFF85CED1);
+    drawRibbon(21.0f, 11.0f, 3.2f, 0xFFA8A399);
+    drawRibbon(11.0f, 21.0f, -3.2f, 0xFF85CED1);
+    drawDot(7.5f, 11.0f, 2.6f, 0xFF85CED1);
+    drawDot(7.5f, 21.0f, 2.6f, 0xFFA8A399);
+    drawDot(24.5f, 11.0f, 2.6f, 0xFFA8A399);
+    drawDot(24.5f, 21.0f, 2.6f, 0xFF85CED1);
 
     HBITMAP maskBmp = CreateBitmap(W, H, 1, 1, nullptr);
     ICONINFO ii{};
@@ -133,7 +137,7 @@ std::wstring webViewUserDataDir() {
     PWSTR localAppData = nullptr;
     std::wstring dir;
     if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_LocalAppData, 0, nullptr, &localAppData)) && localAppData) {
-        dir = std::wstring(localAppData) + L"\\FreeRoute\\WebView2";
+        dir = std::wstring(localAppData) + L"\\PatchRibbon\\WebView2";
         CoTaskMemFree(localAppData);
     } else {
         dir = L".\\WebView2";
@@ -191,7 +195,7 @@ private:
         nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
         nid.uCallbackMessage = WM_TRAYICON;
         nid.hIcon = icon;
-        wcscpy_s(nid.szTip, L"Free Route — Live Audio Router");
+        wcscpy_s(nid.szTip, L"Patch Ribbon — Live Audio Router");
         if (Shell_NotifyIconW(NIM_ADD, &nid)) trayAdded = true;
     }
 
@@ -208,11 +212,11 @@ private:
     void showTrayMenu() {
         HMENU menu = CreatePopupMenu();
         if (!menu) return;
-        AppendMenuW(menu, MF_STRING, kMenuOpen, L"Open Free Route");
+        AppendMenuW(menu, MF_STRING, kMenuOpen, L"Open Patch Ribbon");
         AppendMenuW(menu, MF_STRING | (engine->isPanicMuted() ? MF_CHECKED : 0),
             kMenuSafeMute, L"Safe Mute (All Outputs)");
         AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
-        AppendMenuW(menu, MF_STRING, kMenuQuit, L"Quit Free Route");
+        AppendMenuW(menu, MF_STRING, kMenuQuit, L"Quit Patch Ribbon");
 
         POINT pt{};
         GetCursorPos(&pt);
@@ -360,7 +364,7 @@ private:
                     if (FAILED(result) || !env) {
                         MessageBoxW(hwnd,
                             L"Microsoft Edge WebView2 Runtime could not be initialized.",
-                            L"Free Route", MB_ICONERROR);
+                            L"Patch Ribbon", MB_ICONERROR);
                         return result;
                     }
                     env->CreateCoreWebView2Controller(
@@ -405,10 +409,10 @@ private:
                                     const std::wstring uiFolder = locateUiFolder();
                                     if (SUCCEEDED(webview.As(&webview3))) {
                                         webview3->SetVirtualHostNameToFolderMapping(
-                                            L"freeroute.local",
+                                            L"patchribbon.local",
                                             uiFolder.c_str(),
                                             COREWEBVIEW2_HOST_RESOURCE_ACCESS_KIND_ALLOW);
-                                        webview->Navigate(L"https://freeroute.local/index.html");
+                                        webview->Navigate(L"https://patchribbon.local/index.html");
                                     } else {
                                         const std::wstring fileUrl = L"file:///" + uiFolder + L"\\index.html";
                                         webview->Navigate(fileUrl.c_str());
@@ -426,7 +430,7 @@ private:
                 })
                 .Get());
         if (FAILED(hr)) {
-            MessageBoxW(hwnd, L"Failed to start WebView2 host.", L"Free Route", MB_ICONERROR);
+            MessageBoxW(hwnd, L"Failed to start WebView2 host.", L"Patch Ribbon", MB_ICONERROR);
         }
     }
 
@@ -497,7 +501,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show) {
     WNDCLASSEXW wc{};
     wc.cbSize = sizeof(wc);
     wc.hInstance = instance;
-    wc.lpszClassName = L"FreeRouteVfdHost";
+    wc.lpszClassName = L"PatchRibbonVfdHost";
     wc.lpfnWndProc = HostWindow::dispatch;
     wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
     wc.hIcon = host.icon;
@@ -515,7 +519,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show) {
     AdjustWindowRectExForDpi(&bounds, style, FALSE, 0, dpi);
 
     const HWND hwnd = CreateWindowExW(
-        0, wc.lpszClassName, L"Free Route", style,
+        0, wc.lpszClassName, L"Patch Ribbon", style,
         CW_USEDEFAULT, CW_USEDEFAULT,
         bounds.right - bounds.left, bounds.bottom - bounds.top,
         nullptr, nullptr, instance, &host);

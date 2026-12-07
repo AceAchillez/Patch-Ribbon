@@ -13,7 +13,7 @@
 #include <variant>
 #include <vector>
 
-namespace free_route {
+namespace patch_ribbon {
 
 inline std::string toUtf8(std::wstring_view wide) {
     if (wide.empty()) return {};

@@ -72,7 +72,7 @@ export function SimpleView({
   const handleDrop = (e: React.DragEvent) => {
     e.preventDefault();
     setDragOver(false);
-    const raw = e.dataTransfer.getData('application/x-freeroute-source');
+    const raw = e.dataTransfer.getData('application/x-patchribbon-source');
     if (!raw || !effectiveDest) return;
     try {
       const src = JSON.parse(raw);

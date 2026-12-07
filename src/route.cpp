@@ -6,7 +6,7 @@
 #include <array>
 #include <cmath>
 
-namespace free_route {
+namespace patch_ribbon {
 void Peaks::raise(std::atomic<float>& peak, float value) {
     float previous = peak.load(std::memory_order_relaxed);
     while (value > previous && !peak.compare_exchange_weak(previous, value, std::memory_order_relaxed)) {}
@@ -209,7 +209,7 @@ void runWorker(DWORD pid, HANDLE source, HANDLE stop, const Endpoint& output, Ro
 }
 
 Handle openSource(DWORD pid) {
-    if (includesRouter(pid)) check(E_INVALIDARG, L"Select an app process tree that excludes Free Route");
+    if (includesRouter(pid)) check(E_INVALIDARG, L"Select an app process tree that excludes Patch Ribbon");
     Handle source(OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid));
     if (!source) check(HRESULT_FROM_WIN32(GetLastError()), L"Open selected app process");
     return source;

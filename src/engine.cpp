@@ -13,7 +13,7 @@
 #include <filesystem>
 #include <fstream>
 
-namespace free_route {
+namespace patch_ribbon {
 namespace {
 
 constexpr std::size_t kRingSize = 8192; // power of two
@@ -391,7 +391,7 @@ private:
 
     void runAppLoopback() {
         if (pid == 0 || includesRouterProcess(pid)) {
-            setAllStatus(RouteState::Error, L"Cannot route Free Route's own process tree");
+            setAllStatus(RouteState::Error, L"Cannot route Patch Ribbon's own process tree");
             return;
         }
         Handle process(OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid));
@@ -1363,7 +1363,7 @@ std::wstring RoutingEngine::stateFilePath() const {
     PWSTR appData = nullptr;
     std::wstring dir;
     if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_RoamingAppData, 0, nullptr, &appData)) && appData) {
-        dir = std::wstring(appData) + L"\\FreeRoute";
+        dir = std::wstring(appData) + L"\\PatchRibbon";
         CoTaskMemFree(appData);
     } else {
         dir = L".";
@@ -1427,4 +1427,4 @@ void RoutingEngine::loadStateFromDisk() {
     }
 }
 
-} // namespace free_route
+} // namespace patch_ribbon
