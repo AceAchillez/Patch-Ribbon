@@ -18,6 +18,7 @@ import {
 import { bridge } from '../bridge';
 import type { AudioApp, AudioEndpoint, InputChannelMode, RouteItem } from '../types';
 import { VfdMeter } from './VfdMeter';
+import recipeSpotUrl from '../assets/patch-ribbon-recipe-spot.svg';
 
 interface SimpleViewProps {
   apps: AudioApp[];
@@ -440,12 +441,21 @@ export function SimpleView({
       {routes.length === 0 ? (
         <div className="recipes-stage">
           <div className="recipes-head">
-            <h2>Start with a Patch Recipe</h2>
-            <p>
-              Pick a one-click starting patch below, click <strong>+</strong> on any live source in
-              the left rail, or switch to <strong>Matrix</strong> (<code>Ctrl+M</code>) for full
-              channel crosspoints.
-            </p>
+            <div className="recipes-head-copy">
+              <h2>Start with a Patch Recipe</h2>
+              <p>
+                Pick a one-click starting patch below, click <strong>+</strong> on any live source in
+                the left rail, or switch to <strong>Matrix</strong> (<code>Ctrl+M</code>) for full
+                channel crosspoints.
+              </p>
+            </div>
+            <img
+              src={recipeSpotUrl}
+              alt=""
+              aria-hidden="true"
+              className="recipes-spot"
+              draggable={false}
+            />
           </div>
           <div className="recipes-grid">
             <button

@@ -1,6 +1,14 @@
 # Patch Ribbon
 
-Patch Ribbon is a native Windows 11 desktop audio router built around a C++20 multi-route WASAPI graph engine (`48 kHz` 32-bit float, MMCSS `Pro Audio` priority) and a hardware-inspired VFD desktop interface hosted in native Microsoft Edge WebView2.
+<p align="center">
+  <img src="assets/patch-ribbon-hero.jpg" alt="Patch Ribbon brushed basalt audio patchbay faceplate with Aqua Splash VFD meter and patch ribbon" width="100%" />
+</p>
+
+Patch Ribbon is a native Windows 11 (with macOS native build in progress) desktop audio router built around a C++20 multi-route WASAPI graph engine (`48 kHz` 32-bit float, MMCSS `Pro Audio` priority) and a hardware-inspired VFD desktop interface hosted in native Microsoft Edge WebView2.
+
+<p align="center">
+  <img src="reports/patch-ribbon-v03-live.png" alt="Patch Ribbon v0.3 live desktop workspace" width="100%" />
+</p>
 
 ## What the current Windows build does
 

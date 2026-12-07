@@ -68,8 +68,7 @@ HICON createBrandIcon(bool mutedVariant) {
         if (x >= 0 && x < W && y >= 0 && y < H) px[y * W + x] = argb;
     };
 
-    const std::uint32_t accent = mutedVariant ? 0xFFF5C259u : 0xFF85CED1u;
-    const std::uint32_t second = mutedVariant ? 0xFF8A7A5Eu : 0xFFA8A399u;
+    const std::uint32_t accent = mutedVariant ? 0xFFD8A64Eu : 0xFF85CED1u;
 
     for (int y = 0; y < H; ++y) {
         for (int x = 0; x < W; ++x) {
@@ -85,28 +84,31 @@ HICON createBrandIcon(bool mutedVariant) {
         }
     }
 
-    auto drawDot = [&](float cx, float cy, float r, std::uint32_t argb) {
+    // Crisp 1-to-3 split-lane ribbon silhouette (Jury Winner #05, tuned for 16px & 32px tray legibility)
+    auto drawSeg = [&](float x0, float y0, float x1, float y1, float r, std::uint32_t argb) {
+        const float dx = x1 - x0;
+        const float dy = y1 - y0;
+        const float len2 = std::max(1e-4f, dx * dx + dy * dy);
         for (int y = 0; y < H; ++y) {
             for (int x = 0; x < W; ++x) {
-                if (std::hypot(x - cx, y - cy) <= r) setPx(x, y, argb);
+                const float t = std::clamp(((x - x0) * dx + (y - y0) * dy) / len2, 0.0f, 1.0f);
+                const float px = x0 + t * dx;
+                const float py = y0 + t * dy;
+                if (std::hypot(x - px, y - py) <= r) setPx(x, y, argb);
             }
         }
     };
+    const float strokeR = 1.45f;
+    // Incoming left stem splits diagonally into 3 crisp parallel right-hand lanes
+    drawSeg(6.0f, 13.5f, 13.0f, 13.5f, strokeR, accent);
+    drawSeg(13.0f, 13.5f, 18.0f, 8.5f, strokeR, accent);
+    drawSeg(18.0f, 8.5f, 25.5f, 8.5f, strokeR, accent);
 
-    auto drawRibbon = [&](float yStart, float yEnd, float amp, std::uint32_t argb) {
-        for (int i = 0; i <= 60; ++i) {
-            const float t = i / 60.0f;
-            const float x = 7.0f + 18.0f * t;
-            const float y = yStart + (yEnd - yStart) * t + amp * std::sin(t * 3.1415926f);
-            drawDot(x, y, 1.55f, argb);
-        }
-    };
-    drawRibbon(21.0f, 11.0f, 3.2f, second);
-    drawRibbon(11.0f, 21.0f, -3.2f, accent);
-    drawDot(7.5f, 11.0f, 2.6f, accent);
-    drawDot(7.5f, 21.0f, 2.6f, second);
-    drawDot(24.5f, 11.0f, 2.6f, second);
-    drawDot(24.5f, 21.0f, 2.6f, accent);
+    drawSeg(13.5f, 15.5f, 25.5f, 15.5f, strokeR, accent);
+
+    drawSeg(6.0f, 17.5f, 13.0f, 17.5f, strokeR, accent);
+    drawSeg(13.0f, 17.5f, 18.0f, 22.5f, strokeR, accent);
+    drawSeg(18.0f, 22.5f, 25.5f, 22.5f, strokeR, accent);
 
     HBITMAP maskBmp = CreateBitmap(W, H, 1, 1, nullptr);
     ICONINFO ii{};

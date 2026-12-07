@@ -14,6 +14,7 @@ import { MatrixView } from './components/MatrixView';
 import { SimpleView } from './components/SimpleView';
 import { SourcesSidebar } from './components/SourcesSidebar';
 import { TraceDrawer } from './components/TraceDrawer';
+import { BrandMark } from './components/BrandMark';
 import type { AudioApp, AudioEndpoint, EngineState, SnapshotSlot } from './types';
 
 const INITIAL_STATE: EngineState = {
@@ -174,24 +175,7 @@ export function App() {
         <div className="topbar-left">
           <div className="brand">
             <div className="brand-mark" aria-hidden="true">
-              <svg width="18" height="18" viewBox="0 0 18 18" fill="none">
-                <path
-                  d="M3 13C6.5 13 6.5 5 10.5 5C12.8 5 13.8 5 15 5"
-                  stroke="#A8A399"
-                  strokeWidth="1.7"
-                  strokeLinecap="round"
-                />
-                <path
-                  d="M3 5C6.5 5 6.5 13 10.5 13C12.8 13 13.8 13 15 13"
-                  stroke="#85CED1"
-                  strokeWidth="1.9"
-                  strokeLinecap="round"
-                />
-                <circle cx="3" cy="5" r="2" fill="#85CED1" />
-                <circle cx="3" cy="13" r="1.8" fill="#A8A399" />
-                <circle cx="15" cy="13" r="2" fill="#85CED1" />
-                <circle cx="15" cy="5" r="1.8" fill="#A8A399" />
-              </svg>
+              <BrandMark size={20} />
             </div>
             <div>
               <div className="brand-name">Patch Ribbon</div>
@@ -466,7 +450,12 @@ export function App() {
           onClick={() => setShowSettings(false)}
         >
           <div className="popover-card" onClick={(e) => e.stopPropagation()}>
-            <h3>Patch Ribbon Settings</h3>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+              <div className="brand-mark" style={{ width: 28, height: 28 }} aria-hidden="true">
+                <BrandMark size={18} />
+              </div>
+              <h3>Patch Ribbon Settings</h3>
+            </div>
 
             <label className="setting-row" style={{ cursor: 'pointer' }}>
               <div>

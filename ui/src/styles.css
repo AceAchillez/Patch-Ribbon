@@ -145,9 +145,16 @@ body,
   border-radius: 7px;
   background: var(--bg-well);
   border: 1px solid var(--accent-border);
+  color: var(--accent);
   display: grid;
   place-items: center;
   box-shadow: 0 0 12px rgba(133, 206, 209, 0.16), inset 0 1px 0 rgba(255, 255, 255, 0.06);
+}
+
+.app-shell.safe-muted .brand-mark {
+  color: var(--mute);
+  border-color: var(--mute-border);
+  box-shadow: 0 0 12px rgba(216, 166, 78, 0.18), inset 0 1px 0 rgba(255, 255, 255, 0.06);
 }
 
 .brand-name {
@@ -777,6 +784,17 @@ body,
   gap: 16px;
 }
 
+.recipes-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 20px;
+}
+
+.recipes-head-copy {
+  min-width: 0;
+}
+
 .recipes-head h2 {
   font-size: 16.5px;
   font-weight: 700;
@@ -786,6 +804,21 @@ body,
   color: var(--text-secondary);
   font-size: 12.5px;
   margin-top: 3px;
+}
+
+.recipes-spot {
+  flex: 0 0 auto;
+  width: 190px;
+  height: auto;
+  display: block;
+  pointer-events: none;
+  opacity: 0.92;
+}
+
+@media (max-width: 900px) {
+  .recipes-spot {
+    display: none;
+  }
 }
 
 .recipes-grid {
