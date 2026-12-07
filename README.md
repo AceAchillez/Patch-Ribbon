@@ -1,39 +1,46 @@
 # Free Route
 
-The first Windows build routes the stereo audio of one selected app process tree to one playback endpoint. It shows input and output peaks and waits for the selected endpoint to return if Windows takes it offline. The route keeps the app’s original playback active. Choose a different original playback endpoint to hear or measure the routed copy in isolation.
+Free Route is a native Windows 11 desktop audio router built around a C++20 multi-route WASAPI graph engine (`48 kHz` 32-bit float, MMCSS `Pro Audio` priority) and a hardware-inspired VFD desktop interface hosted in native Microsoft Edge WebView2.
 
-## Use the Windows desktop app
+## What the current Windows build does
 
-Open `build/Release/FreeRoute.exe`. Start playback in the source app, then click **Refresh list** and select its process and the playback output. Click **Start route** to start the stereo copy. The input and output meters show peak signal levels in dBFS. **Stop route** stops the copy. The status line reports when the app exits or when the selected output disappears and returns. The first desktop build shares the console’s single-route WASAPI engine.
+- **Multi-route audio graph:** Route multiple applications (`VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK`) and hardware inputs/microphones (`eCapture`) simultaneously, including 1-to-many splits, many-to-1 summing with soft limiting, and multichannel destination pairs.
+- **Simple View + Channel Matrix:** Switch live between horizontal route strips (with 60 FPS `<canvas>` VFD peak/RMS meters, gain faders, smooth 15 ms Mute/Solo/Safe-Mute ramping, L↔R swap, and Mono sum) and an Omnibus-style crosspoint matrix.
+- **Live discovery & recovery:** Automatically tracks apps, icons, pre-route levels, and device hot-plugs via `IMMNotificationClient` without manual refresh; auto-reattaches when a routed app relaunches and auto-reconnects when an output returns.
+- **Actionable Signal Trace & Double-Monitoring protection:** Flags double-monitoring with a 1-click **Mute Original** toggle (`ISimpleAudioVolume`), and keeps live audio running in the system tray when the window is closed.
+- **6 Scene Snapshots:** Save and recall routing presets persisted to `%APPDATA%\FreeRoute\state.json`.
 
 ## Build and run on Windows 11 x64
 
-Use CMake, Visual Studio 2022 Build Tools with the C++ workload, and a Windows SDK that includes `audioclientactivationparams.h`.
+Requires CMake 3.24+, Visual Studio 2022 Build Tools (C++ workload + Windows SDK with `audioclientactivationparams.h`), Node.js 20+, and the `Microsoft.Web.WebView2` NuGet native SDK.
 
 ```powershell
-cmake -S . -B build -G 'Visual Studio 17 2022' -A x64
+# 1. Build the React + TypeScript VFD frontend
+cd ui
+npm install
+npm run build
+cd ..
+
+# 2. Configure and build the C++20 engine + WebView2 desktop app
+cmake -S . -B build -G "Visual Studio 17 2022" -A x64
 cmake --build build --config Release
+
+# 3. Launch Free Route
 .\build\Release\FreeRoute.exe
 ```
 
-The console utility is also available for scripted routing and verification.
+## Console utility & automated DFT audio verification
 
 ```powershell
 .\build\Release\free-route.exe outputs
 .\build\Release\free-route.exe apps
-.\build\Release\free-route.exe route 12345 '<output ID>'
+.\build\Release\free-route.exe engine <app PID> "<output ID>" [seconds]
 ```
 
-Start playback in the app before listing sessions, then use the PID and complete endpoint ID from the first columns. Press Ctrl+C to stop, or append a positive duration in seconds. If the source process exits, select its new PID to route it again. The process tree follows [Windows process loopback](https://learn.microsoft.com/en-us/samples/microsoft/windows-classic-samples/applicationloopbackaudio-sample/) and the destination uses shared WASAPI. The output must have a stereo Windows mix format. The route uses a 44.1 kHz stereo stream and Windows converts to the selected endpoint’s mix rate.
-
-## Verify the route
-
-Use two distinct stereo playback endpoints. Choose a quiet destination and an original endpoint where you can safely play the two low-level test signals. The probe measures the Windows destination mix via endpoint loopback. Node.js runs the two fixture processes and checks the measured frequencies.
+Verify stereo identity and ≥30 dB app isolation across two separate stereo playback endpoints:
 
 ```powershell
-node tests/verify-route.cjs '<original output ID>' '<destination output ID>'
+node tests/verify-route.cjs "<original output ID>" "<destination output ID>" build/Release build/verification-engine engine
 ```
-
-The test verifies that both apps have active sessions, all four tags reach the original output, and the destination receives the selected app’s two tags with at least 30 dB of channel and app isolation across its measured windows. Logs go to `build/verification` by default. To exercise recovery, keep the source playing and run a longer route. Disable the selected playback endpoint in the Windows Sound control panel, wait for the route status to report it unavailable, then re-enable the same endpoint. The route should resume automatically. A separate physical unplug and reconnect check covers driver and hardware behavior.
 
 See the [Windows acceptance record](WINDOWS-FIRST-ROUTE.md), the [installed Omnibus test ledger](OMNIBUS-3.1-VERIFICATION.md), and the [Windows and macOS release checklist](HANDOFF.md#omnibus-parity-checklist-for-the-finished-release).

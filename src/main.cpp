@@ -1,3 +1,4 @@
+#include "engine.hpp"
 #include "route.hpp"
 
 #include <fcntl.h>
@@ -81,6 +82,25 @@ int wmain(int argc, wchar_t* argv[]) {
         if (command == L"route" && (argc == 4 || argc == 5)) {
             const auto output = openEndpoint(enumerator.Get(), argv[3]);
             return route(parseNumber(argv[2]), readEndpoint(output.Get()), argc == 5 ? parseNumber(argv[4]) : 0);
+        }
+        if (command == L"engine" && (argc == 4 || argc == 5)) {
+            const auto output = openEndpoint(enumerator.Get(), argv[3]);
+            const auto ep = readEndpoint(output.Get());
+            const DWORD pid = parseNumber(argv[2]);
+            const DWORD seconds = argc == 5 ? parseNumber(argv[4]) : 10;
+            RoutingEngine engine;
+            RouteConfig cfg;
+            cfg.sourceKind = SourceKind::App;
+            cfg.sourcePid = pid;
+            cfg.destEndpointId = ep.id;
+            cfg.destName = ep.name;
+            const auto id = engine.addRoute(std::move(cfg));
+            std::wcout << L"Routing to " << ep.name << L" via RoutingEngine (" << toWide(id) << L")" << std::endl;
+            const auto deadline = GetTickCount64() + 1000ULL * seconds;
+            while (GetTickCount64() < deadline) Sleep(200);
+            engine.removeRoute(id);
+            std::wcout << L"Route stopped." << std::endl;
+            return 0;
         }
         usage();
         return 2;

@@ -3,7 +3,7 @@ const { mkdirSync, createWriteStream } = require('node:fs');
 const path = require('node:path');
 const { setTimeout: delay } = require('node:timers/promises');
 
-const [donor, output, bin = 'build/Release', logDir = 'build/verification'] = process.argv.slice(2);
+const [donor, output, bin = 'build/Release', logDir = 'build/verification', mode = 'route'] = process.argv.slice(2);
 if (!donor || !output || donor.toLowerCase() === output.toLowerCase()) {
     console.error('Usage: node tests/verify-route.cjs "<original output ID>" "<test output ID>" [bin] [logDir]');
     process.exit(2);
@@ -74,7 +74,7 @@ async function verify() {
     }
 
     const donorProbe = execute('donor', 'free-route-signal', ['probe', donor, '9']);
-    const route = execute('route', 'free-route', ['route', String(selected.child.pid), output, '12']);
+    const route = execute('route', 'free-route', [mode, String(selected.child.pid), output, '12']);
     await delay(2000);
     const outputProbe = execute('output', 'free-route-signal', ['probe', output, '7']);
     const donorWindows = windows(await completed(donorProbe));

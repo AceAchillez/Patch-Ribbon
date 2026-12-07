@@ -1,365 +1,538 @@
-#include "route.hpp"
+#include "engine.hpp"
 
-#include <commctrl.h>
+#include <WebView2.h>
+#include <dwmapi.h>
+#include <shellapi.h>
+#include <shlobj.h>
+#include <shlwapi.h>
+#include <wrl/client.h>
+#include <wrl/event.h>
 
 #include <algorithm>
-#include <array>
 #include <cmath>
+#include <filesystem>
 #include <memory>
-#include <tuple>
-
-#ifdef _MSC_VER
-#pragma comment(linker, "/manifestdependency:\"type='win32' name='Microsoft.Windows.Common-Controls' version='6.0.0.0' processorArchitecture='*' publicKeyToken='6595b64144ccf1df' language='*'\"")
-#endif
+#include <string>
+#include <vector>
 
 namespace {
 using namespace free_route;
-enum ControlId { sourceId = 101, outputId, refreshId, startId, stopId };
-constexpr int minimumWidth = 630;
-constexpr int minimumHeight = 480;
-constexpr UINT_PTR refreshTimer = 1;
+using Microsoft::WRL::Callback;
+using Microsoft::WRL::ComPtr;
 
-void writeText(HWND control, const std::wstring& text) {
-    if (GetWindowTextLengthW(control) == static_cast<int>(text.size())) {
-        std::wstring current(text.size() + 1, L'\0');
-        GetWindowTextW(control, current.data(), static_cast<int>(current.size()));
-        current.resize(text.size());
-        if (current == text) return;
+constexpr UINT WM_TRAYICON = WM_APP + 1;
+constexpr UINT_PTR kMeterTimer = 1;
+constexpr UINT_PTR kStateTimer = 2;
+constexpr UINT kTrayId = 1001;
+constexpr UINT kMenuOpen = 2001;
+constexpr UINT kMenuSafeMute = 2002;
+constexpr UINT kMenuQuit = 2003;
+
+#ifndef DWMWA_USE_IMMERSIVE_DARK_MODE
+#define DWMWA_USE_IMMERSIVE_DARK_MODE 20
+#endif
+#ifndef DWMWA_CAPTION_COLOR
+#define DWMWA_CAPTION_COLOR 35
+#endif
+#ifndef DWMWA_TEXT_COLOR
+#define DWMWA_TEXT_COLOR 36
+#endif
+
+// Synthesize a crisp 32x32 VFD Hardware icon (Warm Carbon + Pantone 2027 Aqua Splash nodes)
+HICON createBrandIcon() {
+    constexpr int W = 32, H = 32;
+    BITMAPV5HEADER bi{};
+    bi.bV5Size = sizeof(bi);
+    bi.bV5Width = W;
+    bi.bV5Height = -H; // top-down
+    bi.bV5Planes = 1;
+    bi.bV5BitCount = 32;
+    bi.bV5Compression = BI_BITFIELDS;
+    bi.bV5RedMask = 0x00FF0000;
+    bi.bV5GreenMask = 0x0000FF00;
+    bi.bV5BlueMask = 0x000000FF;
+    bi.bV5AlphaMask = 0xFF000000;
+
+    void* bits = nullptr;
+    HDC hdc = GetDC(nullptr);
+    HBITMAP colorBmp = CreateDIBSection(hdc, reinterpret_cast<BITMAPINFO*>(&bi), DIB_RGB_COLORS, &bits, nullptr, 0);
+    ReleaseDC(nullptr, hdc);
+    if (!colorBmp || !bits) return LoadIconW(nullptr, IDI_APPLICATION);
+
+    auto* px = static_cast<std::uint32_t*>(bits);
+    auto setPx = [&](int x, int y, std::uint32_t argb) {
+        if (x >= 0 && x < W && y >= 0 && y < H) px[y * W + x] = argb;
+    };
+
+    // Rounded Warm Carbon tile with Aqua Splash border & signal nodes
+    for (int y = 0; y < H; ++y) {
+        for (int x = 0; x < W; ++x) {
+            const float dx = std::max(0.0f, std::abs(x - 15.5f) - 10.5f);
+            const float dy = std::max(0.0f, std::abs(y - 15.5f) - 10.5f);
+            const float d = std::hypot(dx, dy);
+            if (d <= 4.5f) {
+                if (d >= 3.2f) setPx(x, y, 0xFF85CED1); // Aqua Splash border
+                else setPx(x, y, 0xFF171615);           // Warm Carbon fill
+            } else {
+                setPx(x, y, 0x00000000);
+            }
+        }
     }
-    SetWindowTextW(control, text.c_str());
+
+    auto drawDot = [&](float cx, float cy, float r, std::uint32_t argb) {
+        for (int y = 0; y < H; ++y) {
+            for (int x = 0; x < W; ++x) {
+                if (std::hypot(x - cx, y - cy) <= r) setPx(x, y, argb);
+            }
+        }
+    };
+    auto drawLine = [&](float x0, float y0, float x1, float y1, std::uint32_t argb) {
+        for (int i = 0; i <= 40; ++i) {
+            const float t = i / 40.0f;
+            drawDot(x0 + (x1 - x0) * t, y0 + (y1 - y0) * t, 1.3f, argb);
+        }
+    };
+
+    drawLine(9.5f, 10.0f, 22.5f, 16.0f, 0xFF85CED1);
+    drawLine(9.5f, 22.0f, 22.5f, 16.0f, 0xFF85CED1);
+    drawDot(9.0f, 10.0f, 3.0f, 0xFF85CED1);
+    drawDot(9.0f, 22.0f, 3.0f, 0xFFA8A399);
+    drawDot(23.0f, 16.0f, 3.4f, 0xFF85CED1);
+
+    HBITMAP maskBmp = CreateBitmap(W, H, 1, 1, nullptr);
+    ICONINFO ii{};
+    ii.fIcon = TRUE;
+    ii.hbmColor = colorBmp;
+    ii.hbmMask = maskBmp;
+    HICON icon = CreateIconIndirect(&ii);
+    DeleteObject(colorBmp);
+    DeleteObject(maskBmp);
+    return icon ? icon : LoadIconW(nullptr, IDI_APPLICATION);
 }
 
-struct Meter {
-    HWND label{};
-    HWND bar{};
-    HWND reading{};
+std::wstring locateUiFolder() {
+    wchar_t exePath[MAX_PATH]{};
+    GetModuleFileNameW(nullptr, exePath, MAX_PATH);
+    std::filesystem::path exeDir = std::filesystem::path(exePath).parent_path();
 
-    void show(float peak) const {
-        const auto db = peak > 0 ? 20 * std::log10(peak) : -60.f;
-        const auto position = static_cast<int>(std::lround((std::clamp(db, -60.f, 0.f) + 60.f) * 100 / 60));
-        SendMessageW(bar, PBM_SETPOS, position, 0);
-        writeText(reading, db <= -60.f ? L"Silent" : std::to_wstring(static_cast<int>(std::lround(db))) + L" dBFS");
+    const std::filesystem::path candidates[] = {
+        exeDir / L"ui",
+        exeDir.parent_path().parent_path() / L"ui" / L"dist",
+        std::filesystem::current_path() / L"ui" / L"dist"
+    };
+    for (const auto& c : candidates) {
+        std::error_code ec;
+        if (std::filesystem::exists(c / L"index.html", ec)) {
+            return std::filesystem::weakly_canonical(c, ec).wstring();
+        }
     }
-};
+    return (exeDir / L"ui").wstring();
+}
 
-class Window {
+std::wstring webViewUserDataDir() {
+    PWSTR localAppData = nullptr;
+    std::wstring dir;
+    if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_LocalAppData, 0, nullptr, &localAppData)) && localAppData) {
+        dir = std::wstring(localAppData) + L"\\FreeRoute\\WebView2";
+        CoTaskMemFree(localAppData);
+    } else {
+        dir = L".\\WebView2";
+    }
+    std::error_code ec;
+    std::filesystem::create_directories(dir, ec);
+    return dir;
+}
+
+class HostWindow {
 public:
-    explicit Window(HINSTANCE instance) : instance(instance) {}
-    ~Window() {
-        if (bodyFont) DeleteObject(bodyFont);
-        if (titleFont) DeleteObject(titleFont);
+    HostWindow() : icon(createBrandIcon()), engine(std::make_unique<RoutingEngine>()) {}
+    ~HostWindow() {
+        removeTrayIcon();
+        if (icon) DestroyIcon(icon);
     }
 
-    static LRESULT CALLBACK dispatch(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) {
-        if (message == WM_NCCREATE) {
-            auto* self = static_cast<Window*>(reinterpret_cast<CREATESTRUCTW*>(lParam)->lpCreateParams);
+    static LRESULT CALLBACK dispatch(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+        if (msg == WM_NCCREATE) {
+            auto* self = static_cast<HostWindow*>(reinterpret_cast<CREATESTRUCTW*>(lParam)->lpCreateParams);
             self->hwnd = hwnd;
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(self));
         }
-        auto* self = reinterpret_cast<Window*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
-        return self ? self->handle(message, wParam, lParam) : DefWindowProcW(hwnd, message, wParam, lParam);
+        auto* self = reinterpret_cast<HostWindow*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+        return self ? self->handle(msg, wParam, lParam) : DefWindowProcW(hwnd, msg, wParam, lParam);
     }
 
     HWND hwnd{};
+    HICON icon{};
 
 private:
-    HINSTANCE instance;
-    ComPtr<IMMDeviceEnumerator> enumerator;
-    std::vector<Session> sessions;
-    std::vector<Endpoint> endpoints;
-    std::unique_ptr<RoutingSession> route;
-    bool stopping = false;
-    HFONT bodyFont{};
-    HFONT titleFont{};
-    std::vector<HWND> controls;
-    HWND title{}, description{}, sourceLabel{}, source{}, outputLabel{}, output{}, refresh{}, start{}, stop{};
-    HWND levels{}, status{}, note{}, counters{};
-    std::array<Meter, 4> meters{};
+    std::unique_ptr<RoutingEngine> engine;
+    ComPtr<ICoreWebView2Controller> controller;
+    ComPtr<ICoreWebView2> webview;
+    bool uiReady = false;
+    bool trayAdded = false;
+    bool quitting = false;
+    std::string lastStateJson;
 
-    HWND control(const wchar_t* type, const wchar_t* text, DWORD style, int id = 0) {
-        auto child = CreateWindowExW(0, type, text, WS_CHILD | WS_VISIBLE | style, 0, 0, 0, 0,
-            hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)), instance, nullptr);
-        if (!child) check(HRESULT_FROM_WIN32(GetLastError()), L"Create desktop control");
-        controls.push_back(child);
-        return child;
+    void applyDarkTitlebar() const {
+        const BOOL dark = TRUE;
+        DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, &dark, sizeof(dark));
+        const COLORREF captionColor = RGB(0x24, 0x23, 0x20); // Brushed Basalt
+        const COLORREF textColor = RGB(0xF3, 0xF0, 0xEA);    // Warm Bone
+        DwmSetWindowAttribute(hwnd, DWMWA_CAPTION_COLOR, &captionColor, sizeof(captionColor));
+        DwmSetWindowAttribute(hwnd, DWMWA_TEXT_COLOR, &textColor, sizeof(textColor));
     }
 
-    HWND label(const wchar_t* text, DWORD style = SS_LEFT) { return control(L"Static", text, style); }
-
-    int scale(int size) const { return MulDiv(size, GetDpiForWindow(hwnd), 96); }
-
-    void setFonts() {
-        const auto updatedBody = CreateFontW(-scale(16), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
-            DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, L"Segoe UI");
-        const auto updatedTitle = CreateFontW(-scale(32), 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE,
-            DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, L"Segoe UI");
-        for (const auto child : controls) {
-            const auto font = child == title ? updatedTitle : updatedBody;
-            SendMessageW(child, WM_SETFONT, reinterpret_cast<WPARAM>(font), TRUE);
-        }
-        if (bodyFont) DeleteObject(bodyFont);
-        if (titleFont) DeleteObject(titleFont);
-        bodyFont = updatedBody;
-        titleFont = updatedTitle;
+    void addTrayIcon() {
+        if (trayAdded) return;
+        NOTIFYICONDATAW nid{};
+        nid.cbSize = sizeof(nid);
+        nid.hWnd = hwnd;
+        nid.uID = kTrayId;
+        nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
+        nid.uCallbackMessage = WM_TRAYICON;
+        nid.hIcon = icon;
+        wcscpy_s(nid.szTip, L"Free Route — Live Audio Router");
+        if (Shell_NotifyIconW(NIM_ADD, &nid)) trayAdded = true;
     }
 
-    void layout() const {
-        if (!title) return;
-        RECT client{};
-        GetClientRect(hwnd, &client);
-        const int width = MulDiv(client.right, 96, GetDpiForWindow(hwnd));
-        constexpr int edge = 28;
-        const int content = width - 2 * edge;
-        const auto place = [&](HWND child, int x, int y, int w, int h) {
-            MoveWindow(child, scale(x), scale(y), scale(w), scale(h), TRUE);
-        };
-        place(title, edge, 24, content, 44);
-        place(description, edge, 71, content, 24);
-        place(sourceLabel, edge, 112, content, 21);
-        place(source, edge, 136, content, 265);
-        place(outputLabel, edge, 178, content, 21);
-        place(output, edge, 202, content, 265);
-        place(refresh, edge, 247, 120, 34);
-        place(start, width - edge - 230, 247, 122, 34);
-        place(stop, width - edge - 100, 247, 100, 34);
-        place(levels, edge, 303, content, 22);
-        const auto meterWidth = (content - 28) / 2;
-        for (std::size_t index = 0; index < meters.size(); ++index) {
-            const auto& meter = meters[index];
-            const int x = edge + static_cast<int>(index / 2) * (meterWidth + 28);
-            const int y = 332 + static_cast<int>(index % 2) * 28;
-            place(meter.label, x, y - 3, 63, 23);
-            place(meter.bar, x + 65, y, meterWidth - 133, 15);
-            place(meter.reading, x + meterWidth - 64, y - 3, 64, 23);
-        }
-        place(status, edge, 407, content, 42);
-        place(note, edge, 452, content, 26);
-        place(counters, edge, 484, content, 23);
+    void removeTrayIcon() {
+        if (!trayAdded) return;
+        NOTIFYICONDATAW nid{};
+        nid.cbSize = sizeof(nid);
+        nid.hWnd = hwnd;
+        nid.uID = kTrayId;
+        Shell_NotifyIconW(NIM_DELETE, &nid);
+        trayAdded = false;
     }
 
-    void initialize() {
-        enumerator = makeEnumerator();
-        title = label(L"Free Route");
-        description = label(L"Route an app’s stereo audio to a playback device.");
-        sourceLabel = label(L"&Source app");
-        source = control(WC_COMBOBOXW, L"Source app", CBS_DROPDOWNLIST | CBS_HASSTRINGS | WS_VSCROLL | WS_TABSTOP, sourceId);
-        outputLabel = label(L"&Playback output");
-        output = control(WC_COMBOBOXW, L"Playback output", CBS_DROPDOWNLIST | CBS_HASSTRINGS | WS_VSCROLL | WS_TABSTOP, outputId);
-        refresh = control(L"Button", L"&Refresh list", BS_PUSHBUTTON | WS_TABSTOP, refreshId);
-        start = control(L"Button", L"S&tart route", BS_DEFPUSHBUTTON | WS_TABSTOP, startId);
-        stop = control(L"Button", L"St&op route", BS_PUSHBUTTON | WS_TABSTOP, stopId);
-        levels = label(L"Signal levels");
-        constexpr const wchar_t* names[] = {L"Input L", L"Input R", L"Output L", L"Output R"};
-        for (std::size_t index = 0; index < meters.size(); ++index) {
-            auto& meter = meters[index];
-            meter.label = label(names[index]);
-            meter.bar = control(PROGRESS_CLASSW, names[index], PBS_SMOOTH);
-            SendMessageW(meter.bar, PBM_SETRANGE32, 0, 100);
-            meter.reading = label(L"Silent", SS_RIGHT);
-        }
-        status = label(L"Ready. Choose an app and an output.");
-        note = label(L"");
-        counters = label(L"");
-        setFonts();
-        layout();
-        refreshChoices();
-        SetTimer(hwnd, refreshTimer, 125, nullptr);
-    }
+    void showTrayMenu() {
+        HMENU menu = CreatePopupMenu();
+        if (!menu) return;
+        AppendMenuW(menu, MF_STRING, kMenuOpen, L"Open Free Route");
+        AppendMenuW(menu, MF_STRING | (engine->isPanicMuted() ? MF_CHECKED : 0),
+            kMenuSafeMute, L"Safe Mute (All Outputs)");
+        AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+        AppendMenuW(menu, MF_STRING, kMenuQuit, L"Quit Free Route");
 
-    template <typename T>
-    static const T* selection(HWND combo, const std::vector<T>& items) {
-        const auto index = static_cast<std::size_t>(SendMessageW(combo, CB_GETCURSEL, 0, 0));
-        return index < items.size() ? &items[index] : nullptr;
-    }
-
-    void refreshChoices() {
-        const auto* currentSource = selection(source, sessions);
-        const auto currentPid = currentSource ? currentSource->pid : 0;
-        const auto* currentOutput = selection(output, endpoints);
-        const auto currentId = currentOutput ? currentOutput->id : L"";
-        auto nextSessions = listSessions(enumerator.Get());
-        auto nextEndpoints = listEndpoints(enumerator.Get(), DEVICE_STATE_ACTIVE);
-        std::sort(nextSessions.begin(), nextSessions.end(), [](const Session& a, const Session& b) {
-            if (a.active != b.active) return a.active;
-            return std::tie(a.app, a.pid, a.endpoint) < std::tie(b.app, b.pid, b.endpoint);
-        });
-        std::sort(nextEndpoints.begin(), nextEndpoints.end(), [](const Endpoint& a, const Endpoint& b) {
-            return std::tie(a.name, a.id) < std::tie(b.name, b.id);
-        });
-        SendMessageW(source, CB_RESETCONTENT, 0, 0);
-        SendMessageW(output, CB_RESETCONTENT, 0, 0);
-        sessions.clear();
-        int sourceIndex = -1;
-        for (auto& item : nextSessions) {
-            if (std::any_of(sessions.begin(), sessions.end(), [&](const auto& shown) { return shown.pid == item.pid; })) continue;
-            const auto text = item.app + L"  ·  " + std::to_wstring(item.pid) + (item.active ? L"  ·  Playing" : L"  ·  Idle");
-            if (SendMessageW(source, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(text.c_str())) < 0) break;
-            if (item.pid == currentPid) sourceIndex = static_cast<int>(sessions.size());
-            sessions.push_back(std::move(item));
-        }
-        endpoints.clear();
-        int outputIndex = -1;
-        for (auto& endpoint : nextEndpoints) {
-            if (SendMessageW(output, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(endpoint.name.c_str())) < 0) break;
-            if (currentId == endpoint.id) outputIndex = static_cast<int>(endpoints.size());
-            endpoints.push_back(std::move(endpoint));
-        }
-        SendMessageW(source, CB_SETCURSEL, sourceIndex, 0);
-        SendMessageW(output, CB_SETCURSEL, outputIndex, 0);
-        updateControls();
-        writeText(status, sessions.empty() ? L"Start playback in an app, then refresh the list." :
-            endpoints.empty() ? L"No Windows playback outputs are available." : L"Choose an app and an output.");
-    }
-
-    void updateControls() const {
-        const auto* app = selection(source, sessions);
-        const auto* endpoint = selection(output, endpoints);
-        const bool idle = !route;
-        EnableWindow(source, idle);
-        EnableWindow(output, idle);
-        EnableWindow(refresh, idle);
-        EnableWindow(start, idle && app && endpoint);
-        EnableWindow(stop, !idle && !stopping);
-        writeText(note, app && endpoint && app->endpointId == endpoint->id ?
-            L"This output also plays the original audio. You may hear it twice." : L"The app keeps playing on its original output.");
-    }
-
-    void startRoute() {
-        if (route) return;
-        const auto* app = selection(source, sessions);
-        const auto* endpoint = selection(output, endpoints);
-        if (!app || !endpoint) return;
-        route = std::make_unique<RoutingSession>(app->pid, *endpoint);
-        writeText(status, L"Opening " + app->app + L" → " + endpoint->name + L"…");
-        writeText(counters, L"");
-        updateControls();
-        SetFocus(stop);
-    }
-
-    void stopRoute() {
-        if (!route || stopping) return;
-        stopping = true;
-        route->requestStop();
-        writeText(status, L"Stopping route…");
-        updateControls();
-    }
-
-    void pollRoute() {
-        if (!route) return;
-        const auto finished = route->isFinished();
-        const auto updates = route->status.takeUpdates();
-        if (!stopping && !updates.empty()) writeText(status, updates.back());
-        const auto in = route->status.input.take();
-        const auto out = route->status.output.take();
-        const std::array values{in.left, in.right, out.left, out.right};
-        for (std::size_t i = 0; i < meters.size(); ++i) meters[i].show(finished ? 0.f : values[i]);
-        writeText(counters, L"Buffer underruns  " + std::to_wstring(route->status.underruns.load()) +
-            L"    Overruns  " + std::to_wstring(route->status.overruns.load()) +
-            L"    Capture interruptions  " + std::to_wstring(route->status.discontinuities.load()));
-        if (finished) {
-            if (route->sourceExited()) {
-                const auto index = SendMessageW(source, CB_GETCURSEL, 0, 0);
-                if (index >= 0 && static_cast<std::size_t>(index) < sessions.size()) {
-                    SendMessageW(source, CB_DELETESTRING, index, 0);
-                    sessions.erase(sessions.begin() + index);
-                    SendMessageW(source, CB_SETCURSEL, static_cast<WPARAM>(-1), 0);
-                }
-                writeText(status, L"Source app exited. Restart it, refresh the list, and select it again.");
-            } else if (stopping) {
-                writeText(status, L"Route stopped.");
-            }
-            route.reset();
-            stopping = false;
-            updateControls();
-            const auto focus = GetFocus();
-            if (!focus || focus == stop) SetFocus(IsWindowEnabled(start) ? start : refresh);
+        POINT pt{};
+        GetCursorPos(&pt);
+        SetForegroundWindow(hwnd);
+        const UINT cmd = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, pt.x, pt.y, 0, hwnd, nullptr);
+        DestroyMenu(menu);
+        if (cmd == kMenuOpen) {
+            ShowWindow(hwnd, SW_SHOW);
+            if (IsIconic(hwnd)) ShowWindow(hwnd, SW_RESTORE);
+            SetForegroundWindow(hwnd);
+            pushState(true);
+        } else if (cmd == kMenuSafeMute) {
+            engine->setPanicMute(!engine->isPanicMuted());
+            pushState(true);
+        } else if (cmd == kMenuQuit) {
+            quitting = true;
+            DestroyWindow(hwnd);
         }
     }
 
-    LRESULT handle(UINT message, WPARAM wParam, LPARAM lParam) {
+    void resizeWebView() const {
+        if (!controller) return;
+        RECT bounds{};
+        GetClientRect(hwnd, &bounds);
+        controller->put_Bounds(bounds);
+    }
+
+    void postJson(const std::string& utf8) const {
+        if (!webview || !uiReady) return;
+        const std::wstring wide = toWide(utf8);
+        webview->PostWebMessageAsJson(wide.c_str());
+    }
+
+    void pushState(bool force = false) {
+        if (!webview || !uiReady) return;
+        Json envelope = Json::object();
+        envelope["type"] = "state";
+        envelope["data"] = engine->getFullStateJson();
+        const std::string dumped = envelope.dump();
+        if (!force && dumped == lastStateJson) return;
+        lastStateJson = dumped;
+        postJson(dumped);
+    }
+
+    void pushMeters() const {
+        if (!webview || !uiReady || !IsWindowVisible(hwnd) || IsIconic(hwnd)) return;
+        Json envelope = Json::object();
+        envelope["type"] = "meters";
+        envelope["data"] = engine->getMetersJson();
+        postJson(envelope.dump());
+    }
+
+    void handleWebMessage(const std::wstring& raw) {
         try {
-            switch (message) {
-            case WM_CREATE: initialize(); return 0;
-            case WM_SIZE: layout(); return 0;
-            case WM_DPICHANGED: {
-                const auto& rect = *reinterpret_cast<const RECT*>(lParam);
-                SetWindowPos(hwnd, nullptr, rect.left, rect.top, rect.right - rect.left, rect.bottom - rect.top,
-                    SWP_NOZORDER | SWP_NOACTIVATE);
-                setFonts();
-                layout();
-                return 0;
+            Json msg = Json::parse(toUtf8(raw));
+            const auto* cmdVal = msg.find("cmd");
+            if (!cmdVal || !cmdVal->isString()) return;
+            const std::string cmd = cmdVal->asString();
+
+            if (cmd == "ready") {
+                uiReady = true;
+                pushState(true);
+                return;
             }
-            case WM_GETMINMAXINFO: {
-                auto* info = reinterpret_cast<MINMAXINFO*>(lParam);
-                info->ptMinTrackSize = {scale(minimumWidth), scale(minimumHeight + 82)};
-                return 0;
-            }
-            case WM_COMMAND:
-                if (HIWORD(wParam) == CBN_SELCHANGE) updateControls();
-                if (HIWORD(wParam) == BN_CLICKED) {
-                    switch (LOWORD(wParam)) {
-                    case refreshId: if (!route) refreshChoices(); break;
-                    case startId: startRoute(); break;
-                    case stopId: stopRoute(); break;
-                    }
+            if (cmd == "addRoute") {
+                RouteConfig cfg;
+                if (const auto* k = msg.find("sourceKind")) {
+                    cfg.sourceKind = (k->asString() == "capture") ? SourceKind::CaptureDevice : SourceKind::App;
                 }
-                return 0;
-            case WM_TIMER: if (wParam == refreshTimer) pollRoute(); return 0;
-            case WM_DESTROY:
-                KillTimer(hwnd, refreshTimer);
-                route.reset();
-                PostQuitMessage(0);
-                return 0;
+                if (const auto* v = msg.find("sourcePid")) cfg.sourcePid = static_cast<DWORD>(v->asUint());
+                if (const auto* v = msg.find("sourceExe")) cfg.sourceExe = v->asWide();
+                if (const auto* v = msg.find("sourceName")) cfg.sourceName = v->asWide();
+                if (const auto* v = msg.find("sourceEndpointId")) cfg.sourceEndpointId = v->asWide();
+                if (const auto* v = msg.find("destEndpointId")) cfg.destEndpointId = v->asWide();
+                if (const auto* v = msg.find("destName")) cfg.destName = v->asWide();
+                if (const auto* v = msg.find("destChL")) cfg.destChL = v->asUint(0);
+                if (const auto* v = msg.find("destChR")) cfg.destChR = v->asUint(1);
+                engine->addRoute(std::move(cfg));
+                pushState(true);
+                return;
             }
-        } catch (const AudioError& error) {
-            const auto messageText = describe(error);
-            if (message == WM_CREATE) {
-                MessageBoxW(hwnd, messageText.c_str(), L"Free Route", MB_ICONERROR);
-                return -1;
+            if (cmd == "removeRoute") {
+                if (const auto* id = msg.find("id")) engine->removeRoute(id->asString());
+                pushState(true);
+                return;
             }
-            writeText(status, messageText);
+            if (cmd == "updateRoute") {
+                const auto* id = msg.find("id");
+                const auto* patch = msg.find("patch");
+                if (id && patch && patch->isObject()) engine->updateRoute(id->asString(), *patch);
+                pushState(true);
+                return;
+            }
+            if (cmd == "clearAllRoutes") {
+                engine->clearAllRoutes();
+                pushState(true);
+                return;
+            }
+            if (cmd == "setPanicMute") {
+                if (const auto* m = msg.find("muted")) engine->setPanicMute(m->asBool());
+                pushState(true);
+                return;
+            }
+            if (cmd == "clearClips") {
+                engine->clearClips();
+                pushState(true);
+                return;
+            }
+            if (cmd == "setOriginalAppMute") {
+                const auto* rid = msg.find("routeId");
+                const auto* m = msg.find("mute");
+                if (rid && m) engine->setOriginalAppMute(rid->asString(), m->asBool());
+                pushState(true);
+                return;
+            }
+            if (cmd == "saveSnapshot") {
+                const int slot = msg.find("slot") ? msg.find("slot")->asInt(0) : 0;
+                const std::string name = msg.find("name") ? msg.find("name")->asString() : "";
+                engine->saveSnapshot(slot, name);
+                pushState(true);
+                return;
+            }
+            if (cmd == "recallSnapshot") {
+                const int slot = msg.find("slot") ? msg.find("slot")->asInt(0) : 0;
+                engine->recallSnapshot(slot);
+                pushState(true);
+                return;
+            }
+            if (cmd == "clearSnapshot") {
+                const int slot = msg.find("slot") ? msg.find("slot")->asInt(0) : 0;
+                engine->clearSnapshot(slot);
+                pushState(true);
+                return;
+            }
+        } catch (...) {
+        }
+    }
+
+    void initWebView() {
+        const std::wstring userData = webViewUserDataDir();
+        const HRESULT hr = CreateCoreWebView2EnvironmentWithOptions(
+            nullptr, userData.c_str(), nullptr,
+            Callback<ICoreWebView2CreateCoreWebView2EnvironmentCompletedHandler>(
+                [this](HRESULT result, ICoreWebView2Environment* env) -> HRESULT {
+                    if (FAILED(result) || !env) {
+                        MessageBoxW(hwnd,
+                            L"Microsoft Edge WebView2 Runtime could not be initialized.",
+                            L"Free Route", MB_ICONERROR);
+                        return result;
+                    }
+                    env->CreateCoreWebView2Controller(
+                        hwnd,
+                        Callback<ICoreWebView2CreateCoreWebView2ControllerCompletedHandler>(
+                            [this](HRESULT ctrlResult, ICoreWebView2Controller* ctrl) -> HRESULT {
+                                if (FAILED(ctrlResult) || !ctrl) return ctrlResult;
+                                controller = ctrl;
+                                controller->get_CoreWebView2(&webview);
+
+                                // Match Warm Carbon (#171615) background to eliminate white flash
+                                ComPtr<ICoreWebView2Controller2> ctrl2;
+                                if (SUCCEEDED(controller.As(&ctrl2))) {
+                                    COREWEBVIEW2_COLOR bg{0xFF, 0x17, 0x16, 0x15};
+                                    ctrl2->put_DefaultBackgroundColor(bg);
+                                }
+
+                                ComPtr<ICoreWebView2Settings> settings;
+                                if (webview && SUCCEEDED(webview->get_Settings(&settings))) {
+                                    settings->put_AreDefaultContextMenusEnabled(FALSE);
+                                    settings->put_IsStatusBarEnabled(FALSE);
+                                    settings->put_IsZoomControlEnabled(FALSE);
+                                    settings->put_AreDevToolsEnabled(TRUE);
+                                }
+
+                                if (webview) {
+                                    EventRegistrationToken token{};
+                                    webview->add_WebMessageReceived(
+                                        Callback<ICoreWebView2WebMessageReceivedEventHandler>(
+                                            [this](ICoreWebView2*, ICoreWebView2WebMessageReceivedEventArgs* args) -> HRESULT {
+                                                LPWSTR raw = nullptr;
+                                                if (SUCCEEDED(args->TryGetWebMessageAsString(&raw)) && raw) {
+                                                    std::unique_ptr<wchar_t, TaskMemoryDeleter> guard(raw);
+                                                    handleWebMessage(guard.get());
+                                                }
+                                                return S_OK;
+                                            })
+                                            .Get(),
+                                        &token);
+
+                                    ComPtr<ICoreWebView2_3> webview3;
+                                    const std::wstring uiFolder = locateUiFolder();
+                                    if (SUCCEEDED(webview.As(&webview3))) {
+                                        webview3->SetVirtualHostNameToFolderMapping(
+                                            L"freeroute.local",
+                                            uiFolder.c_str(),
+                                            COREWEBVIEW2_HOST_RESOURCE_ACCESS_KIND_ALLOW);
+                                        webview->Navigate(L"https://freeroute.local/index.html");
+                                    } else {
+                                        const std::wstring fileUrl = L"file:///" + uiFolder + L"\\index.html";
+                                        webview->Navigate(fileUrl.c_str());
+                                    }
+                                }
+
+                                resizeWebView();
+                                controller->put_IsVisible(TRUE);
+                                SetTimer(hwnd, kMeterTimer, 16, nullptr);  // ~60 FPS meters
+                                SetTimer(hwnd, kStateTimer, 400, nullptr); // live topology sync
+                                return S_OK;
+                            })
+                            .Get());
+                    return S_OK;
+                })
+                .Get());
+        if (FAILED(hr)) {
+            MessageBoxW(hwnd, L"Failed to start WebView2 host.", L"Free Route", MB_ICONERROR);
+        }
+    }
+
+    LRESULT handle(UINT msg, WPARAM wParam, LPARAM lParam) {
+        switch (msg) {
+        case WM_CREATE:
+            applyDarkTitlebar();
+            SendMessageW(hwnd, WM_SETICON, ICON_BIG, reinterpret_cast<LPARAM>(icon));
+            SendMessageW(hwnd, WM_SETICON, ICON_SMALL, reinterpret_cast<LPARAM>(icon));
+            addTrayIcon();
+            initWebView();
+            return 0;
+        case WM_SIZE:
+            resizeWebView();
+            return 0;
+        case WM_GETMINMAXINFO: {
+            auto* info = reinterpret_cast<MINMAXINFO*>(lParam);
+            const UINT dpi = GetDpiForWindow(hwnd);
+            info->ptMinTrackSize = {MulDiv(960, dpi, 96), MulDiv(600, dpi, 96)};
             return 0;
         }
-        return DefWindowProcW(hwnd, message, wParam, lParam);
+        case WM_TIMER:
+            if (wParam == kMeterTimer) pushMeters();
+            else if (wParam == kStateTimer) pushState(false);
+            return 0;
+        case WM_TRAYICON:
+            if (LOWORD(lParam) == WM_LBUTTONDBLCLK || LOWORD(lParam) == WM_LBUTTONUP) {
+                ShowWindow(hwnd, SW_SHOW);
+                if (IsIconic(hwnd)) ShowWindow(hwnd, SW_RESTORE);
+                SetForegroundWindow(hwnd);
+                pushState(true);
+            } else if (LOWORD(lParam) == WM_RBUTTONUP || LOWORD(lParam) == WM_CONTEXTMENU) {
+                showTrayMenu();
+            }
+            return 0;
+        case WM_CLOSE:
+            if (!quitting && trayAdded) {
+                // Keep live audio routing active in the system tray!
+                ShowWindow(hwnd, SW_HIDE);
+                return 0;
+            }
+            DestroyWindow(hwnd);
+            return 0;
+        case WM_DESTROY:
+            KillTimer(hwnd, kMeterTimer);
+            KillTimer(hwnd, kStateTimer);
+            removeTrayIcon();
+            if (controller) {
+                controller->Close();
+                controller.Reset();
+            }
+            webview.Reset();
+            engine.reset();
+            PostQuitMessage(0);
+            return 0;
+        }
+        return DefWindowProcW(hwnd, msg, wParam, lParam);
     }
 };
-}
+
+} // namespace
 
 int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show) {
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
-    const INITCOMMONCONTROLSEX controls{sizeof(INITCOMMONCONTROLSEX), ICC_PROGRESS_CLASS};
-    if (!InitCommonControlsEx(&controls)) return 1;
-    try {
-        const Apartment apartment;
-        Window window(instance);
-        WNDCLASSEXW windowClass{};
-        windowClass.cbSize = sizeof(windowClass);
-        windowClass.hInstance = instance;
-        windowClass.lpszClassName = L"FreeRouteDesktop";
-        windowClass.lpfnWndProc = Window::dispatch;
-        windowClass.hCursor = LoadCursorW(nullptr, IDC_ARROW);
-        windowClass.hbrBackground = GetSysColorBrush(COLOR_WINDOW);
-        if (!RegisterClassExW(&windowClass)) return 1;
-        constexpr DWORD style = WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN;
-        const auto dpi = GetDpiForSystem();
-        RECT bounds{0, 0, MulDiv(760, dpi, 96), MulDiv(528, dpi, 96)};
-        AdjustWindowRectExForDpi(&bounds, style, FALSE, 0, dpi);
-        const auto hwnd = CreateWindowExW(0, windowClass.lpszClassName, L"Free Route", style,
-            CW_USEDEFAULT, CW_USEDEFAULT, bounds.right - bounds.left, bounds.bottom - bounds.top,
-            nullptr, nullptr, instance, &window);
-        if (!hwnd) return 1;
-        ShowWindow(hwnd, show);
-        MSG msg{};
-        int result;
-        while ((result = GetMessageW(&msg, nullptr, 0, 0)) > 0) {
-            if (!IsDialogMessageW(hwnd, &msg)) {
-                TranslateMessage(&msg);
-                DispatchMessageW(&msg);
-            }
-        }
-        return result < 0 ? 1 : static_cast<int>(msg.wParam);
-    } catch (const AudioError& error) {
-        MessageBoxW(nullptr, describe(error).c_str(), L"Free Route", MB_ICONERROR);
+    const Apartment sta(COINIT_APARTMENTTHREADED);
+
+    HostWindow host;
+    WNDCLASSEXW wc{};
+    wc.cbSize = sizeof(wc);
+    wc.hInstance = instance;
+    wc.lpszClassName = L"FreeRouteVfdHost";
+    wc.lpfnWndProc = HostWindow::dispatch;
+    wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+    wc.hIcon = host.icon;
+    wc.hIconSm = host.icon;
+    HBRUSH carbonBrush = CreateSolidBrush(RGB(0x17, 0x16, 0x15));
+    wc.hbrBackground = carbonBrush;
+    if (!RegisterClassExW(&wc)) {
+        DeleteObject(carbonBrush);
         return 1;
     }
+
+    constexpr DWORD style = WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN;
+    const UINT dpi = GetDpiForSystem();
+    RECT bounds{0, 0, MulDiv(1220, dpi, 96), MulDiv(760, dpi, 96)};
+    AdjustWindowRectExForDpi(&bounds, style, FALSE, 0, dpi);
+
+    const HWND hwnd = CreateWindowExW(
+        0, wc.lpszClassName, L"Free Route", style,
+        CW_USEDEFAULT, CW_USEDEFAULT,
+        bounds.right - bounds.left, bounds.bottom - bounds.top,
+        nullptr, nullptr, instance, &host);
+    if (!hwnd) {
+        DeleteObject(carbonBrush);
+        return 1;
+    }
+
+    ShowWindow(hwnd, show);
+    UpdateWindow(hwnd);
+
+    MSG msg{};
+    int result;
+    while ((result = GetMessageW(&msg, nullptr, 0, 0)) > 0) {
+        TranslateMessage(&msg);
+        DispatchMessageW(&msg);
+    }
+    DeleteObject(carbonBrush);
+    return result < 0 ? 1 : static_cast<int>(msg.wParam);
 }

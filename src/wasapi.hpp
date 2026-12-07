@@ -6,6 +6,7 @@
 #include <wrl/client.h>
 
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <string>
 #include <string_view>
@@ -13,8 +14,10 @@
 
 namespace free_route {
 using Microsoft::WRL::ComPtr;
-constexpr unsigned sampleRate = 44100;
+constexpr unsigned sampleRate = 44100;           // Legacy console/signal test default
+constexpr unsigned engineSampleRate = 48000;     // Native studio rate for multi-route engine
 constexpr REFERENCE_TIME renderDuration = 300'000; // 30 ms, in 100 ns units
+constexpr REFERENCE_TIME lowLatencyRenderDuration = 100'000; // 10 ms, in 100 ns units
 
 struct Stereo {
     float left;
@@ -32,14 +35,26 @@ bool endpointLost(HRESULT result);
 
 class Apartment {
 public:
-    Apartment();
+    explicit Apartment(DWORD coinit = COINIT_MULTITHREADED);
     ~Apartment();
     Apartment(const Apartment&) = delete;
     Apartment& operator=(const Apartment&) = delete;
+private:
+    bool initialized = false;
+};
+
+class MmcssGuard {
+public:
+    explicit MmcssGuard(const wchar_t* taskName = L"Pro Audio");
+    ~MmcssGuard();
+    MmcssGuard(const MmcssGuard&) = delete;
+    MmcssGuard& operator=(const MmcssGuard&) = delete;
+private:
+    HANDLE taskHandle = nullptr;
 };
 
 struct CloseHandleDeleter {
-    void operator()(HANDLE handle) const { CloseHandle(handle); }
+    void operator()(HANDLE handle) const { if (handle && handle != INVALID_HANDLE_VALUE) CloseHandle(handle); }
 };
 using Handle = std::unique_ptr<void, CloseHandleDeleter>;
 Handle makeEvent(bool manual = false);
@@ -52,34 +67,60 @@ using WaveFormat = std::unique_ptr<WAVEFORMATEX, TaskMemoryDeleter>;
 struct Endpoint {
     std::wstring id;
     std::wstring name;
-    DWORD state;
+    DWORD state = 0;
+    bool isCapture = false;
+    bool isDefault = false;
+    unsigned channels = 2;
+    unsigned sampleRate = 48000;
 };
 
 struct Session {
-    DWORD pid;
+    DWORD pid = 0;
     std::wstring app;
     std::wstring endpoint;
-    bool active;
+    bool active = false;
     std::wstring endpointId;
+    std::wstring displayName;
+    std::wstring exePath;
+    bool muted = false;
+    float volume = 1.0f;
+    float peak = 0.0f;
 };
 
 ComPtr<IMMDeviceEnumerator> makeEnumerator();
-Endpoint readEndpoint(IMMDevice* device);
-std::vector<Endpoint> listEndpoints(IMMDeviceEnumerator* enumerator, DWORD states);
+Endpoint readEndpoint(IMMDevice* device, bool isCapture = false, const std::wstring& defaultId = {});
+std::vector<Endpoint> listEndpoints(IMMDeviceEnumerator* enumerator, DWORD states, EDataFlow flow = eRender);
 std::vector<Session> listSessions(IMMDeviceEnumerator* enumerator);
+bool setSessionMute(IMMDeviceEnumerator* enumerator, DWORD pid, const std::wstring& endpointId, bool mute);
 std::wstring processName(HANDLE process);
+std::wstring processFullPath(HANDLE process);
+std::wstring friendlyAppName(const std::wstring& exePath, const std::wstring& fallbackExe, const std::wstring& sessionDisplayName);
 ComPtr<IMMDevice> openEndpoint(IMMDeviceEnumerator* enumerator, const std::wstring& endpointId);
 bool isEndpointActive(IMMDeviceEnumerator* enumerator, const std::wstring& endpointId);
 WaveFormat getMixFormat(IAudioClient* client);
 ComPtr<IAudioClient> endpointClient(IMMDevice* device);
 ComPtr<IAudioClient> activateProcessCapture(DWORD pid, HANDLE stopEvent);
 WAVEFORMATEX captureFormat();
+WAVEFORMATEX floatStereoFormat(unsigned rate = engineSampleRate);
 bool isStereo(const WAVEFORMATEX& format, bool requireFloat = false);
 unsigned parseNumber(std::wstring_view value);
 
+class DeviceNotifier {
+public:
+    using Callback = std::function<void(const std::wstring& endpointId, const wchar_t* kind)>;
+    DeviceNotifier(IMMDeviceEnumerator* enumerator, Callback callback);
+    ~DeviceNotifier();
+    DeviceNotifier(const DeviceNotifier&) = delete;
+    DeviceNotifier& operator=(const DeviceNotifier&) = delete;
+
+private:
+    ComPtr<IMMDeviceEnumerator> enumerator;
+    ComPtr<IMMNotificationClient> client;
+};
+
 class Renderer {
 public:
-    explicit Renderer(IMMDevice* device);
+    explicit Renderer(IMMDevice* device, unsigned requestedRate = sampleRate, REFERENCE_TIME duration = renderDuration, bool allowMultichannel = false);
     ~Renderer();
     void start();
     UINT32 available() const;
@@ -89,5 +130,21 @@ public:
     ComPtr<IAudioRenderClient> render;
     UINT32 bufferFrames = 0;
     DWORD mixRate = 0;
+    unsigned renderRate = sampleRate;
+    unsigned renderChannels = 2;
+};
+
+class CaptureDevice {
+public:
+    explicit CaptureDevice(IMMDevice* device, unsigned targetRate = engineSampleRate);
+    ~CaptureDevice();
+    void start();
+
+    Handle event = makeEvent();
+    ComPtr<IAudioClient> client;
+    ComPtr<IAudioCaptureClient> capture;
+    UINT32 bufferFrames = 0;
+    unsigned channels = 2;
+    unsigned rate = engineSampleRate;
 };
 }
