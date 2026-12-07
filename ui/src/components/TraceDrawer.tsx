@@ -6,6 +6,7 @@ interface TraceDrawerProps {
   route: RouteItem | undefined;
   routeCount: number;
   mmcssActive: boolean;
+  sampleRate: number;
   anyClip: boolean;
   saveError: string;
 }
@@ -14,6 +15,7 @@ export function TraceDrawer({
   route,
   routeCount,
   mmcssActive,
+  sampleRate,
   anyClip,
   saveError,
 }: TraceDrawerProps) {
@@ -29,7 +31,7 @@ export function TraceDrawer({
           </span>
         </div>
         <div className="trace-metrics">
-          <span>Engine: 48.0 kHz Float · {mmcssActive ? 'MMCSS Pro Audio' : 'Standby'}</span>
+          <span>Engine: {sampleRate ? `${(sampleRate / 1000).toFixed(1)} kHz Float` : 'No output'} · {bridge.isMac() ? 'Core Audio' : mmcssActive ? 'MMCSS Pro Audio' : 'Standby'}</span>
           <span>Routes: {routeCount}</span>
         </div>
       </footer>
@@ -80,7 +82,7 @@ export function TraceDrawer({
         <span>
           XRuns {route.underruns}/{route.overruns}/{route.hardResets}
         </span>
-        <span>{mmcssActive ? 'MMCSS' : 'Normal prio'}</span>
+        <span>{bridge.isMac() ? 'Core Audio' : mmcssActive ? 'MMCSS' : 'Normal prio'}</span>
         {anyClip && (
           <button className="clip-tag" onClick={() => bridge.clearClips()}>
             Clear Clips

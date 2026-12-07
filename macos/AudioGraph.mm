@@ -1,0 +1,1104 @@
+#import "AudioGraph.h"
+
+#import <AppKit/AppKit.h>
+#import <AVFoundation/AVFoundation.h>
+#import <AudioToolbox/AudioToolbox.h>
+#import <CoreAudio/CoreAudio.h>
+#import <CoreAudio/AudioHardwareTapping.h>
+#import <CoreAudio/CATapDescription.h>
+
+#include "dsp.hpp"
+#include <array>
+#include <cstring>
+#include <memory>
+#include <unordered_map>
+#include <mach/mach_time.h>
+#include <libproc.h>
+#include <vector>
+#include <unistd.h>
+
+namespace {
+using namespace patch_ribbon;
+
+constexpr unsigned blockSize = 256;
+constexpr AudioObjectID systemObject = kAudioObjectSystemObject;
+static_assert(std::atomic<float>::is_always_lock_free);
+static_assert(std::atomic<bool>::is_always_lock_free);
+static_assert(std::atomic<unsigned>::is_always_lock_free);
+static_assert(std::atomic<std::size_t>::is_always_lock_free);
+
+AudioObjectPropertyAddress address(UInt32 selector, UInt32 scope = kAudioObjectPropertyScopeGlobal) {
+    return {selector, scope, kAudioObjectPropertyElementMain};
+}
+
+template<class T>
+T property(AudioObjectID object, UInt32 selector, T fallback = {},
+           UInt32 scope = kAudioObjectPropertyScopeGlobal) {
+    auto key = address(selector, scope);
+    T result{};
+    UInt32 size = sizeof(result);
+    return AudioObjectGetPropertyData(object, &key, 0, nullptr, &size, &result) == noErr
+        ? result : fallback;
+}
+
+NSString *stringProperty(AudioObjectID object, UInt32 selector) {
+    CFStringRef value = property<CFStringRef>(object, selector);
+    return value ? CFBridgingRelease(value) : @"";
+}
+
+std::vector<AudioObjectID> objectList(AudioObjectID object, UInt32 selector,
+                                     UInt32 scope = kAudioObjectPropertyScopeGlobal) {
+    auto key = address(selector, scope);
+    UInt32 size = 0;
+    if (AudioObjectGetPropertyDataSize(object, &key, 0, nullptr, &size) != noErr || !size) return {};
+    std::vector<AudioObjectID> list(size / sizeof(AudioObjectID));
+    if (AudioObjectGetPropertyData(object, &key, 0, nullptr, &size, list.data()) != noErr) return {};
+    list.resize(size / sizeof(AudioObjectID));
+    return list;
+}
+
+unsigned channelCount(AudioObjectID device, UInt32 scope) {
+    auto key = address(kAudioDevicePropertyStreamConfiguration, scope);
+    UInt32 size = 0;
+    if (AudioObjectGetPropertyDataSize(device, &key, 0, nullptr, &size) != noErr ||
+        size < offsetof(AudioBufferList, mBuffers)) return 0;
+    auto data = std::make_unique<std::byte[]>(size);
+    auto *list = reinterpret_cast<AudioBufferList *>(data.get());
+    if (AudioObjectGetPropertyData(device, &key, 0, nullptr, &size, list) != noErr) return 0;
+    unsigned count = 0;
+    for (UInt32 i = 0; i < list->mNumberBuffers; ++i) count += list->mBuffers[i].mNumberChannels;
+    return count;
+}
+
+unsigned nominalRate(AudioObjectID device) {
+    return static_cast<unsigned>(property<Float64>(device, kAudioDevicePropertyNominalSampleRate));
+}
+
+bool floatStreams(AudioObjectID device, UInt32 scope) {
+    auto streams = objectList(device, kAudioDevicePropertyStreams, scope);
+    if (streams.empty()) return false;
+    for (auto stream : streams) {
+        auto format = property<AudioStreamBasicDescription>(stream, kAudioStreamPropertyVirtualFormat);
+        if (format.mFormatID != kAudioFormatLinearPCM || format.mBitsPerChannel != 32 ||
+            !(format.mFormatFlags & kAudioFormatFlagIsFloat) ||
+            (format.mFormatFlags & kAudioFormatFlagIsBigEndian) ||
+            format.mBytesPerFrame != sizeof(float) * ((format.mFormatFlags & kAudioFormatFlagIsNonInterleaved)
+                ? 1 : format.mChannelsPerFrame)) return false;
+    }
+    return true;
+}
+
+struct Channel {
+    float *samples = nullptr;
+    unsigned stride = 0;
+    unsigned frames = 0;
+};
+Channel channel(const AudioBufferList *buffers, unsigned number) {
+    if (!buffers) return {};
+    for (unsigned i = 0; i < buffers->mNumberBuffers; ++i) {
+        const auto &buffer = buffers->mBuffers[i];
+        if (number < buffer.mNumberChannels) {
+            if (!buffer.mData) return {};
+            return {static_cast<float *>(buffer.mData) + number, buffer.mNumberChannels,
+                    static_cast<unsigned>(buffer.mDataByteSize / sizeof(float) / buffer.mNumberChannels)};
+        }
+        number -= buffer.mNumberChannels;
+    }
+    return {};
+}
+
+float clean(float value) { return std::isfinite(value) ? value : 0.0f; }
+
+struct Level {
+    std::atomic<float> left{0}, right{0}, rmsL{0}, rmsR{0};
+    void set(float l, float r, float sumL, float sumR, unsigned n) {
+        left.store(l, std::memory_order_relaxed);
+        right.store(r, std::memory_order_relaxed);
+        rmsL.store(std::sqrt(sumL / n), std::memory_order_relaxed);
+        rmsR.store(std::sqrt(sumR / n), std::memory_order_relaxed);
+    }
+};
+
+struct DownsampleFilter {
+    static constexpr unsigned taps = 65;
+    std::array<float, taps> kernel{};
+    std::array<StereoFrame, 128> history{};
+    unsigned cursor = 0;
+    bool active = false;
+
+    void configure(unsigned sourceRate, unsigned destinationRate) {
+        if (sourceRate <= destinationRate) return;
+        active = true;
+        const double cutoff = 0.47 * destinationRate / sourceRate;
+        double total = 0;
+        for (unsigned i = 0; i < taps; ++i) {
+            const int offset = static_cast<int>(i) - static_cast<int>(taps / 2);
+            const double x = 2 * std::numbers::pi * cutoff * offset;
+            const double window = 0.42 - 0.5 * std::cos(2 * std::numbers::pi * i / (taps - 1)) +
+                0.08 * std::cos(4 * std::numbers::pi * i / (taps - 1));
+            const double coefficient = 2 * cutoff * (offset ? std::sin(x) / x : 1) * window;
+            kernel[i] = static_cast<float>(coefficient);
+            total += coefficient;
+        }
+        for (auto &value : kernel) value /= static_cast<float>(total);
+    }
+
+    StereoFrame process(StereoFrame frame) {
+        if (!active) return frame;
+        history[cursor] = frame;
+        StereoFrame filtered{};
+        for (unsigned i = 0; i < taps; ++i) {
+            auto sample = history[(cursor - i) & 127u];
+            filtered.left += sample.left * kernel[i];
+            filtered.right += sample.right * kernel[i];
+        }
+        cursor = (cursor + 1) & 127u;
+        return filtered;
+    }
+};
+
+struct Feed {
+    StereoRing ring;
+    AdaptiveResampler resampler;
+    DownsampleFilter antiAlias;
+    std::atomic<unsigned> overruns{0}, underruns{0}, resets{0}, fill{0};
+    std::atomic<float> drift{0}, targetGain{0};
+    std::atomic<bool> swap{false}, mono{false}, clipped{false}, soloSuppressed{false};
+    unsigned srcL = 0, srcR = 1, dstL = 0, dstR = 1;
+    float currentGain = 0, rampTarget = 0, rampStep = 0;
+    unsigned rampRemaining = 0;
+    Level input, output;
+    std::atomic<bool> retired{false}, hardSilence{false};
+};
+
+using FeedList = std::vector<std::shared_ptr<Feed>>;
+constexpr OSStatus pending = 1;
+constexpr OSStatus microphoneDenied = 2;
+
+const FeedList emptyFeeds;
+
+struct CallbackUse {
+    std::atomic<unsigned> &active;
+    explicit CallbackUse(std::atomic<unsigned> &count) : active(count) { active.fetch_add(1); }
+    ~CallbackUse() { active.fetch_sub(1); }
+};
+
+struct IO {
+    AudioObjectID device = kAudioObjectUnknown, tap = kAudioObjectUnknown;
+    AudioDeviceIOProcID proc = nullptr;
+    AudioUnit unit = nullptr;
+    bool aggregate = false, started = false;
+    unsigned rate = 0, channels = 0;
+    std::shared_ptr<std::atomic<bool>> safeMute;
+    std::atomic<const FeedList *> feeds{nullptr};
+    std::atomic<unsigned> callbacks{0};
+    std::atomic<uint64_t> lastCallback{0};
+    std::atomic<OSStatus> result{pending};
+    NSTimeInterval requestedAt = NSProcessInfo.processInfo.systemUptime;
+    std::unique_ptr<FeedList> owned;
+    std::vector<std::unique_ptr<FeedList>> retiredLists;
+
+    void collect() {
+        // A callback enters before loading feeds. Once the old pointer is unpublished,
+        // a zero count means no reader still owns it, including a stopped device.
+        if (callbacks.load() == 0) retiredLists.clear();
+    }
+
+    void publish(const FeedList &list) {
+        if (!owned || *owned != list) {
+            auto next = std::make_unique<FeedList>(list);
+            feeds.store(next.get());
+            if (owned) retiredLists.push_back(std::move(owned));
+            owned = std::move(next);
+        }
+        collect();
+    }
+    std::vector<Channel> outputChannels;
+    std::atomic<bool> clipped{false};
+    Level output;
+#ifdef PATCH_RIBBON_VERIFY
+    StereoRing probe;
+    std::atomic<unsigned> probeOverruns{0};
+    std::atomic<unsigned> probeFrames{0}, clockGaps{0};
+    double nextSampleTime = 0;
+    bool seenSampleTime = false;
+#endif
+
+    OSStatus start(AudioDeviceIOProc callback, UInt32 unusedScope) {
+        OSStatus result = AudioDeviceCreateIOProcID(device, callback, this, &proc);
+        if (result != noErr) return result;
+        const auto count = objectList(device, kAudioDevicePropertyStreams, unusedScope).size();
+        if (count) {
+            UInt32 size = static_cast<UInt32>(offsetof(AudioHardwareIOProcStreamUsage, mStreamIsOn) +
+                                              count * sizeof(UInt32));
+            auto data = std::make_unique<std::byte[]>(size);
+            auto *usage = reinterpret_cast<AudioHardwareIOProcStreamUsage *>(data.get());
+            usage->mIOProc = reinterpret_cast<void *>(proc);
+            usage->mNumberStreams = static_cast<UInt32>(count);
+            std::fill_n(usage->mStreamIsOn, count, 0);
+            auto key = address(kAudioDevicePropertyIOProcStreamUsage, unusedScope);
+            result = AudioObjectSetPropertyData(device, &key, 0, nullptr, size, usage);
+        }
+        if (result == noErr) {
+            result = AudioDeviceStart(device, proc);
+            started = result == noErr;
+        }
+        return result;
+    }
+
+    bool close() {
+        if (unit) {
+            if (started) AudioOutputUnitStop(unit);
+            AudioUnitUninitialize(unit);
+            if (AudioComponentInstanceDispose(unit) != noErr) return false;
+            unit = nullptr;
+        }
+        if (proc) {
+            if (started) AudioDeviceStop(device, proc);
+            const auto status = AudioDeviceDestroyIOProcID(device, proc);
+            if (status != noErr && status != kAudioHardwareBadObjectError && status != kAudioHardwareBadDeviceError) {
+                return false;
+            }
+            proc = nullptr;
+        }
+        if (aggregate) {
+            AudioHardwareDestroyAggregateDevice(device);
+            aggregate = false;
+        }
+        if (tap != kAudioObjectUnknown) {
+            AudioHardwareDestroyProcessTap(tap);
+            tap = kAudioObjectUnknown;
+        }
+        return callbacks.load() == 0;
+    }
+
+    ~IO() { close(); }
+};
+
+OSStatus capture(AudioObjectID, const AudioTimeStamp *, const AudioBufferList *in,
+                 const AudioTimeStamp *, AudioBufferList *, const AudioTimeStamp *, void *context) {
+    auto &io = *static_cast<IO *>(context);
+    CallbackUse use(io.callbacks);
+    io.lastCallback.store(mach_continuous_time(), std::memory_order_relaxed);
+    auto *list = io.feeds.load();
+    if (!list) return noErr;
+    std::array<StereoFrame, blockSize> samples;
+    for (const auto &feed : *list) {
+        if (feed->retired.load(std::memory_order_relaxed)) continue;
+        auto left = channel(in, feed->srcL);
+        auto right = channel(in, feed->srcR);
+        unsigned frames = std::min(left.frames, right.frames);
+        float peakL = 0, peakR = 0, sumL = 0, sumR = 0;
+        for (unsigned offset = 0; offset < frames; offset += blockSize) {
+            const unsigned count = std::min(blockSize, frames - offset);
+            for (unsigned n = 0; n < count; ++n) {
+                const float l = clean(left.samples[(offset + n) * left.stride]);
+                const float r = clean(right.samples[(offset + n) * right.stride]);
+                samples[n] = feed->antiAlias.process({l, r});
+                peakL = std::max(peakL, std::abs(l));
+                peakR = std::max(peakR, std::abs(r));
+                sumL += l * l;
+                sumR += r * r;
+            }
+            feed->ring.push(samples.data(), count, feed->overruns);
+        }
+        feed->input.set(peakL, peakR, sumL, sumR, std::max(frames, 1u));
+    }
+    return noErr;
+}
+
+float limited(float value) {
+    constexpr float knee = 0.85f;
+    float magnitude = std::abs(value);
+    if (magnitude <= knee) return value;
+    float excess = magnitude - knee;
+    return std::copysign(knee + (1 - knee) * excess / (excess + (1 - knee)), value);
+}
+
+OSStatus render(AudioObjectID, [[maybe_unused]] const AudioTimeStamp *time, const AudioBufferList *,
+                const AudioTimeStamp *, AudioBufferList *out, const AudioTimeStamp *, void *context) {
+    auto &io = *static_cast<IO *>(context);
+    CallbackUse use(io.callbacks);
+    io.lastCallback.store(mach_continuous_time(), std::memory_order_relaxed);
+    if (!out) return noErr;
+    for (unsigned i = 0; i < out->mNumberBuffers; ++i) {
+        auto &buffer = out->mBuffers[i];
+        if (buffer.mData) std::memset(buffer.mData, 0, buffer.mDataByteSize);
+    }
+
+    for (unsigned i = 0; i < io.channels; ++i) io.outputChannels[i] = channel(out, i);
+    std::array<StereoFrame, blockSize> samples;
+    const bool muted = io.safeMute->load(std::memory_order_relaxed);
+    auto *list = io.feeds.load();
+    for (const auto &feed : list ? *list : emptyFeeds) {
+        if (feed->retired.load(std::memory_order_relaxed)) continue;
+        const bool gated = feed->hardSilence.load();
+        if (gated) {
+            feed->currentGain = feed->rampTarget = 0;
+            feed->rampRemaining = 0;
+            feed->output.set(0, 0, 0, 0, 1);
+        }
+        auto left = io.outputChannels[feed->dstL];
+        auto right = io.outputChannels[feed->dstR];
+        const unsigned frames = std::min(left.frames, right.frames);
+        const bool swap = feed->swap.load(std::memory_order_relaxed);
+        const bool mono = feed->mono.load(std::memory_order_relaxed);
+        const float target = muted || gated ? 0.0f : feed->targetGain.load(std::memory_order_relaxed);
+        if (target != feed->rampTarget) {
+            feed->rampTarget = target;
+            feed->rampRemaining = std::max(1u, static_cast<unsigned>(0.015 * io.rate));
+            feed->rampStep = (target - feed->currentGain) / feed->rampRemaining;
+        }
+        float peakL = 0, peakR = 0, sumL = 0, sumR = 0;
+        for (unsigned offset = 0; offset < frames; offset += blockSize) {
+            const unsigned count = std::min(blockSize, frames - offset);
+            auto pull = feed->resampler.pull(feed->ring, samples.data(), count, feed->underruns, feed->resets);
+            feed->fill.store(static_cast<unsigned>(pull.measuredFill), std::memory_order_relaxed);
+            feed->drift.store(static_cast<float>(pull.currentTrimPpm), std::memory_order_relaxed);
+            for (unsigned n = 0; n < count; ++n) {
+                if (feed->rampRemaining) {
+                    feed->currentGain += feed->rampStep;
+                    if (--feed->rampRemaining == 0) feed->currentGain = feed->rampTarget;
+                }
+                auto [l, r] = samples[n];
+                if (swap) std::swap(l, r);
+                if (mono) l = r = 0.5f * (l + r);
+                l *= feed->currentGain;
+                r *= feed->currentGain;
+                if (feed->dstL == feed->dstR) {
+                    left.samples[(offset + n) * left.stride] += (l + r) * 0.5f;
+                } else {
+                    left.samples[(offset + n) * left.stride] += l;
+                    right.samples[(offset + n) * right.stride] += r;
+                }
+                peakL = std::max(peakL, std::abs(l));
+                peakR = std::max(peakR, std::abs(r));
+                sumL += l * l;
+                sumR += r * r;
+            }
+        }
+        if (std::max(peakL, peakR) > 1) feed->clipped.store(true, std::memory_order_relaxed);
+        feed->output.set(peakL, peakR, sumL, sumR, std::max(frames, 1u));
+    }
+
+    float peak[2]{}, sum[2]{};
+    unsigned count[2]{};
+    bool clipped = false;
+    for (unsigned ch = 0; ch < io.channels; ++ch) {
+        const auto dest = io.outputChannels[ch];
+        float p = 0, s = 0;
+        for (unsigned n = 0; n < dest.frames; ++n) {
+            auto &value = dest.samples[n * dest.stride];
+            clipped |= std::abs(value) > 1;
+            value = limited(value);
+            p = std::max(p, std::abs(value));
+            s += value * value;
+        }
+        unsigned side = ch % 2;
+        peak[side] = std::max(peak[side], p);
+        sum[side] += s;
+        count[side] += dest.frames;
+    }
+#ifdef PATCH_RIBBON_VERIFY
+    if (io.channels >= 2) {
+        const auto left = io.outputChannels[0], right = io.outputChannels[1];
+        const unsigned frames = std::min(left.frames, right.frames);
+        if (time && (time->mFlags & kAudioTimeStampSampleTimeValid)) {
+            if (io.seenSampleTime && std::abs(time->mSampleTime - io.nextSampleTime) >= 1) {
+                io.clockGaps.fetch_add(1, std::memory_order_relaxed);
+            }
+            io.nextSampleTime = time->mSampleTime + frames;
+            io.seenSampleTime = true;
+        }
+        for (unsigned offset = 0; offset < frames; offset += blockSize) {
+            unsigned count = std::min(blockSize, frames - offset);
+            for (unsigned n = 0; n < count; ++n) {
+                samples[n] = {left.samples[(offset + n) * left.stride], right.samples[(offset + n) * right.stride]};
+            }
+            io.probe.push(samples.data(), count, io.probeOverruns);
+            io.probeFrames.fetch_add(count, std::memory_order_relaxed);
+        }
+    }
+#endif
+    if (clipped) io.clipped.store(true, std::memory_order_relaxed);
+    io.output.set(peak[0], peak[1], sum[0] / std::max(count[0], 1u),
+                  sum[1] / std::max(count[1], 1u), 1);
+    return noErr;
+}
+
+OSStatus renderOutput(void *context, AudioUnitRenderActionFlags *, const AudioTimeStamp *time,
+                      UInt32, UInt32, AudioBufferList *out) {
+    return render(0, time, nullptr, nullptr, out, time, context);
+}
+
+OSStatus startOutput(IO &io) {
+    AudioComponentDescription description{
+        kAudioUnitType_Output, kAudioUnitSubType_HALOutput, kAudioUnitManufacturer_Apple, 0, 0,
+    };
+    auto component = AudioComponentFindNext(nullptr, &description);
+    if (!component) return kAudioHardwareUnsupportedOperationError;
+    UInt32 disabled = 0, enabled = 1;
+    AURenderCallbackStruct callback{renderOutput, &io};
+    AudioStreamBasicDescription format{};
+    format.mSampleRate = io.rate;
+    format.mFormatID = kAudioFormatLinearPCM;
+    format.mFormatFlags = static_cast<UInt32>(kAudioFormatFlagsNativeFloatPacked) | kAudioFormatFlagIsNonInterleaved;
+    format.mBytesPerPacket = format.mBytesPerFrame = sizeof(float);
+    format.mFramesPerPacket = 1;
+    format.mChannelsPerFrame = io.channels;
+    format.mBitsPerChannel = 32;
+    OSStatus status = AudioComponentInstanceNew(component, &io.unit);
+    if (status == noErr) status = AudioUnitSetProperty(io.unit, kAudioOutputUnitProperty_EnableIO,
+        kAudioUnitScope_Input, 1, &disabled, sizeof(disabled));
+    if (status == noErr) status = AudioUnitSetProperty(io.unit, kAudioOutputUnitProperty_EnableIO,
+        kAudioUnitScope_Output, 0, &enabled, sizeof(enabled));
+    if (status == noErr) status = AudioUnitSetProperty(io.unit, kAudioOutputUnitProperty_CurrentDevice,
+        kAudioUnitScope_Global, 0, &io.device, sizeof(io.device));
+    if (status == noErr) status = AudioUnitSetProperty(io.unit, kAudioUnitProperty_StreamFormat,
+        kAudioUnitScope_Input, 0, &format, sizeof(format));
+    if (status == noErr) status = AudioUnitSetProperty(io.unit, kAudioUnitProperty_SetRenderCallback,
+        kAudioUnitScope_Input, 0, &callback, sizeof(callback));
+    if (status == noErr) status = AudioUnitInitialize(io.unit);
+    if (status == noErr) status = AudioOutputUnitStart(io.unit);
+    io.started = status == noErr;
+    return status;
+}
+
+OSStatus configureTap(IO &io, NSArray<NSNumber *> *processes, bool system) {
+    CATapDescription *description = system
+        ? [[CATapDescription alloc] initStereoGlobalTapButExcludeProcesses:processes]
+        : [[CATapDescription alloc] initStereoMixdownOfProcesses:processes];
+    description.name = @"Patch Ribbon Capture";
+    description.privateTap = YES;
+    description.muteBehavior = CATapUnmuted;
+
+    OSStatus error = AudioHardwareCreateProcessTap(description, &io.tap);
+    if (error != noErr) return error;
+
+    NSString *tapUID = stringProperty(io.tap, kAudioTapPropertyUID);
+    if (!tapUID.length) return kAudioHardwareBadObjectError;
+    NSDictionary *config = @{
+        @kAudioAggregateDeviceNameKey: @"Patch Ribbon Capture",
+        @kAudioAggregateDeviceUIDKey: NSUUID.UUID.UUIDString,
+        @kAudioAggregateDeviceIsPrivateKey: @YES,
+        @kAudioAggregateDeviceTapAutoStartKey: @YES,
+        @kAudioAggregateDeviceTapListKey: @[@{
+            @kAudioSubTapUIDKey: tapUID,
+            @kAudioSubTapDriftCompensationKey: @YES,
+        }],
+    };
+    error = AudioHardwareCreateAggregateDevice((__bridge CFDictionaryRef)config, &io.device);
+    io.aggregate = error == noErr;
+    return error;
+}
+
+NSString *sourceKey(NSDictionary *route) {
+    NSString *kind = route[@"sourceKind"];
+    if ([kind isEqualToString:@"capture"]) return [@"input:" stringByAppendingString:route[@"sourceEndpointId"]];
+    if ([kind isEqualToString:@"system"]) return @"system";
+    NSString *identity = route[@"sourceIdentityKey"];
+    if (identity.length) return [@"app:" stringByAppendingString:identity];
+    return [NSString stringWithFormat:@"pid:%@", route[@"sourcePid"]];
+}
+
+NSString *enclosingApplication(pid_t pid) {
+    char path[PROC_PIDPATHINFO_MAXSIZE]{};
+    if (proc_pidpath(pid, path, sizeof(path)) <= 0) return @"";
+    NSString *executable = [NSString stringWithUTF8String:path];
+    NSRange enclosing = [executable rangeOfString:@".app/Contents/"];
+    return enclosing.location != NSNotFound ? [executable substringToIndex:enclosing.location + 4] : @"";
+}
+
+NSString *identityForProcess(AudioObjectID process, pid_t pid) {
+    NSString *application = enclosingApplication(pid);
+    if (application.length) {
+        NSString *bundle = [NSBundle bundleWithPath:application].bundleIdentifier;
+        if (bundle.length) return bundle;
+    }
+    NSString *bundle = stringProperty(process, kAudioProcessPropertyBundleID);
+    if (bundle.length) return bundle;
+    struct proc_bsdinfo info{};
+    if (proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &info, sizeof(info)) != sizeof(info)) return @"";
+    return [NSString stringWithFormat:@"live-pid:%d:%llu:%llu", pid, info.pbi_start_tvsec, info.pbi_start_tvusec];
+}
+
+AudioObjectID ownProcessObject() {
+    pid_t pid = getpid();
+    auto key = address(kAudioHardwarePropertyTranslatePIDToProcessObject);
+    AudioObjectID object = kAudioObjectUnknown;
+    UInt32 size = sizeof(object);
+    if (AudioObjectGetPropertyData(systemObject, &key, sizeof(pid), &pid, &size, &object) != noErr ||
+        object == kAudioObjectUnknown || property<pid_t>(object, kAudioProcessPropertyPID) != pid) {
+        return kAudioObjectUnknown;
+    }
+    return object;
+}
+
+NSArray<NSNumber *> *tapProcesses(NSDictionary *route, bool system) {
+    if (system) {
+        auto self = ownProcessObject();
+        return self == kAudioObjectUnknown ? @[] : @[@(self)];
+    }
+    NSMutableArray *objects = [NSMutableArray array];
+    NSString *identity = route[@"sourceIdentityKey"];
+    for (auto object : objectList(systemObject, kAudioHardwarePropertyProcessObjectList)) {
+        pid_t pid = property<pid_t>(object, kAudioProcessPropertyPID);
+        if (pid <= 0 || pid == getpid()) continue;
+        if (identity.length && [identityForProcess(object, pid) isEqualToString:identity]) [objects addObject:@(object)];
+#ifdef PATCH_RIBBON_VERIFY
+        if (!identity.length && pid == [route[@"sourcePid"] intValue]) [objects addObject:@(object)];
+#endif
+    }
+    return [objects sortedArrayUsingSelector:@selector(compare:)];
+}
+
+NSArray<NSString *> *aggregateMembers(AudioObjectID device) {
+    if (property<UInt32>(device, kAudioDevicePropertyTransportType) != kAudioDeviceTransportTypeAggregate) return @[];
+    CFArrayRef list = property<CFArrayRef>(device, kAudioAggregateDevicePropertyFullSubDeviceList);
+    NSArray *members = list ? CFBridgingRelease(list) : @[];
+    return [members filteredArrayUsingPredicate:[NSPredicate predicateWithBlock:^BOOL(id member, NSDictionary *) {
+        return [member isKindOfClass:NSString.class];
+    }]];
+}
+
+NSDictionary *routeError(NSString *state, NSString *reason) {
+    return @{@"state": state, @"reason": reason};
+}
+#ifdef PATCH_RIBBON_VERIFY
+double filterResponse(unsigned input, unsigned output, double frequency) {
+    DownsampleFilter filter;
+    filter.configure(input, output);
+    double sum = 0;
+    for (unsigned i = 0; i < 10000; ++i) {
+        const auto wave = static_cast<float>(std::sin(2 * std::numbers::pi * frequency * i / input));
+        const float value = filter.process({wave, wave}).left;
+        if (i >= 1000) sum += value * value;
+    }
+    return 20 * std::log10(std::sqrt(2 * sum / 9000));
+}
+
+bool verifyCallbackMix() {
+    if (std::abs(filterResponse(96000, 48000, 20000)) > 0.6 ||
+        filterResponse(96000, 48000, 30000) > -65 ||
+        filterResponse(48000, 44100, 23800) > -55 ||
+        filterResponse(192000, 48000, 40000) > -60) return false;
+    constexpr unsigned frames = 128;
+    auto a = std::make_shared<Feed>(), b = std::make_shared<Feed>(), c = std::make_shared<Feed>();
+    auto &first = *a, &second = *b, &split = *c;
+    first.srcL = 1; first.srcR = 2; first.dstL = 2; first.dstR = 3;
+    second.srcL = 0; second.srcR = 3; second.dstL = 2; second.dstR = 3;
+    split.srcL = 1; split.srcR = 2; split.dstL = 0; split.dstR = 1;
+    for (Feed *feed : {&first, &second, &split}) {
+        feed->resampler.configure(48000, 48000);
+        feed->targetGain.store(1);
+    }
+    auto muted = std::make_shared<std::atomic<bool>>(false);
+    IO source, destination, branch;
+    source.publish({a, b, c});
+    destination.publish({a, b});
+    branch.publish({c});
+    for (IO *io : {&destination, &branch}) {
+        io->rate = 48000;
+        io->channels = 4;
+        io->safeMute = muted;
+        io->outputChannels.resize(4);
+    }
+    std::array<float, frames * 4> input, summed, splitOut;
+    for (unsigned n = 0; n < frames; ++n) {
+        input[n * 4] = 0.30f;
+        input[n * 4 + 1] = 0.20f;
+        input[n * 4 + 2] = -0.20f;
+        input[n * 4 + 3] = -0.10f;
+    }
+    constexpr UInt32 bytes = sizeof(input);
+    AudioBufferList in{1, {{4, bytes, input.data()}}};
+    AudioBufferList out{1, {{4, bytes, summed.data()}}};
+    AudioBufferList fork{1, {{4, bytes, splitOut.data()}}};
+    auto tick = [&] {
+        capture(0, nullptr, &in, nullptr, nullptr, nullptr, &source);
+        render(0, nullptr, nullptr, nullptr, &out, nullptr, &destination);
+        render(0, nullptr, nullptr, nullptr, &fork, nullptr, &branch);
+    };
+    for (unsigned i = 0; i < 32; ++i) tick();
+    const auto near = [](float value, float expected) { return std::abs(value - expected) < 0.002; };
+    if (!near(summed[0], 0) || !near(summed[1], 0) || !near(summed[2], 0.50f) ||
+        !near(summed[3], -0.30f) || !near(splitOut[0], 0.20f) || !near(splitOut[1], -0.20f)) return false;
+    muted->store(true);
+    for (unsigned i = 0; i < 8; ++i) tick();
+    return std::all_of(summed.begin(), summed.end(), [](float sample) { return sample == 0; }) &&
+        std::all_of(splitOut.begin(), splitOut.end(), [](float sample) { return sample == 0; });
+}
+#endif
+std::string utf8(NSString *value) { return value.UTF8String ?: ""; }
+
+struct Binding {
+    std::shared_ptr<IO> source, output;
+    std::shared_ptr<Feed> feed;
+    bool capture = false, allowed = false;
+};
+
+struct CaptureDrain {
+    std::shared_ptr<IO> output;
+    double tailSeconds;
+};
+
+using Nodes = std::unordered_map<std::string, std::shared_ptr<IO>>;
+using Bindings = std::unordered_map<std::string, Binding>;
+
+NSString *deviceKey(NSDictionary *endpoint, UInt32 scope) {
+    AudioObjectID object = [endpoint[@"object"] unsignedIntValue];
+    NSMutableString *key = [NSMutableString stringWithFormat:@"%@:%@:%@:%@", endpoint[@"id"],
+                            endpoint[@"object"], endpoint[@"sampleRate"], endpoint[@"channels"]];
+    for (auto stream : objectList(object, kAudioDevicePropertyStreams, scope)) {
+        auto f = property<AudioStreamBasicDescription>(stream, kAudioStreamPropertyVirtualFormat);
+        [key appendFormat:@":%u/%u/%u/%u/%u", stream, f.mFormatID, f.mFormatFlags,
+            f.mChannelsPerFrame, f.mBytesPerFrame];
+    }
+    return key;
+}
+
+double callbackAge(const IO &io) {
+    const uint64_t last = io.lastCallback.load(std::memory_order_relaxed);
+    if (!last) return NSProcessInfo.processInfo.systemUptime - io.requestedAt;
+    static const auto scale = [] {
+        mach_timebase_info_data_t timebase{};
+        mach_timebase_info(&timebase);
+        return static_cast<double>(timebase.numer) / timebase.denom / 1e9;
+    }();
+    return static_cast<double>(mach_continuous_time() - last) * scale;
+}
+} // namespace
+
+@implementation PRAudioGraph {
+    std::shared_ptr<std::atomic<bool>> _safeMute;
+    Nodes _sources, _outputs, _outputNodes;
+    Bindings _bindings;
+    NSMutableDictionary<NSString *, NSDictionary *> *_statuses;
+    std::vector<CaptureDrain> _drainingCaptureOutputs;
+    NSTimeInterval _captureBarrierUntil;
+}
+
+- (instancetype)init {
+    if ((self = [super init])) {
+        _safeMute = std::make_shared<std::atomic<bool>>(true);
+        _statuses = [NSMutableDictionary dictionary];
+    }
+    return self;
+}
+
+- (void)dealloc {
+    _safeMute->store(true);
+}
+- (BOOL)isSafeMuted { return _safeMute->load(std::memory_order_relaxed); }
+- (void)setSafeMuted:(BOOL)value { _safeMute->store(value, std::memory_order_relaxed); }
+
+- (NSArray<NSDictionary *> *)endpointsForInput:(BOOL)input {
+    auto selector = input ? kAudioHardwarePropertyDefaultInputDevice : kAudioHardwarePropertyDefaultOutputDevice;
+    auto scope = input ? kAudioDevicePropertyScopeInput : kAudioDevicePropertyScopeOutput;
+    auto defaultDevice = property<AudioObjectID>(systemObject, selector);
+    NSMutableArray *endpoints = [NSMutableArray array];
+    for (auto object : objectList(systemObject, kAudioHardwarePropertyDevices)) {
+        unsigned channels = channelCount(object, scope);
+        NSString *uid = stringProperty(object, kAudioDevicePropertyDeviceUID);
+        NSString *name = stringProperty(object, kAudioObjectPropertyName);
+        if (!channels || !uid.length || property<UInt32>(object, kAudioDevicePropertyIsHidden) ||
+            (property<UInt32>(object, kAudioDevicePropertyTransportType) == kAudioDeviceTransportTypeAggregate &&
+             [name isEqual:@"Patch Ribbon Capture"])) continue;
+        auto transport = property<UInt32>(object, kAudioDevicePropertyTransportType);
+        [endpoints addObject:@{
+            @"id": uid, @"name": name,
+            @"channels": @(channels), @"sampleRate": @(nominalRate(object)),
+            @"isDefault": @(object == defaultDevice),
+            @"isVirtual": @(transport == kAudioDeviceTransportTypeVirtual ||
+                            transport == kAudioDeviceTransportTypeAggregate),
+            @"object": @(object), @"members": aggregateMembers(object), @"bufferFrames": @(property<UInt32>(object, kAudioDevicePropertyBufferFrameSize)),
+        }];
+    }
+    return endpoints;
+}
+
+- (NSArray<NSDictionary *> *)applications {
+    NSMutableDictionary<NSString *, NSMutableDictionary *> *apps = [NSMutableDictionary dictionary];
+    for (auto object : objectList(systemObject, kAudioHardwarePropertyProcessObjectList)) {
+        pid_t pid = property<pid_t>(object, kAudioProcessPropertyPID);
+        if (pid <= 0 || pid == getpid()) continue;
+        NSString *identity = identityForProcess(object, pid);
+        if (!identity.length) continue;
+        BOOL active = property<UInt32>(object, kAudioProcessPropertyIsRunningOutput) != 0;
+        auto devices = objectList(object, kAudioProcessPropertyDevices, kAudioObjectPropertyScopeOutput);
+        auto device = devices.empty() ? kAudioObjectUnknown : devices.front();
+        NSString *outputName = device == kAudioObjectUnknown ? @"Output unknown" : stringProperty(device, kAudioObjectPropertyName);
+        NSRunningApplication *app = [NSRunningApplication runningApplicationWithProcessIdentifier:pid];
+        if (!active && (!app || app.activationPolicy != NSApplicationActivationPolicyRegular)) continue;
+        NSString *path = enclosingApplication(pid);
+        if (!path.length) path = app.bundleURL.path ?: @"";
+        NSString *name = [path.lastPathComponent stringByDeletingPathExtension];
+        if (!name.length) name = app.localizedName;
+        if ([identity isEqual:@"com.apple.WebKit.GPU"]) name = @"Shared WebKit audio";
+        NSString *exe = app.executableURL.lastPathComponent ?: identity;
+        NSMutableDictionary *entry = apps[identity];
+        if (!entry || (active && ![entry[@"active"] boolValue])) {
+            auto count = [entry[@"streamCount"] integerValue];
+            entry = [@{
+                @"pid": @(pid), @"identityKey": identity, @"exe": exe, @"exePath": path,
+                @"name": name ?: exe, @"active": @(active), @"muted": @NO,
+                @"endpoint": outputName,
+                @"endpointId": stringProperty(device, kAudioDevicePropertyDeviceUID),
+                @"streamCount": @(count + 1),
+            } mutableCopy];
+            apps[identity] = entry;
+        } else {
+            entry[@"streamCount"] = @([entry[@"streamCount"] integerValue] + 1);
+        }
+    }
+    return [apps.allValues sortedArrayUsingDescriptors:@[
+        [NSSortDescriptor sortDescriptorWithKey:@"name" ascending:YES selector:@selector(localizedStandardCompare:)],
+        [NSSortDescriptor sortDescriptorWithKey:@"identityKey" ascending:YES],
+    ]];
+}
+
+- (void)beginIO:(const std::shared_ptr<IO> &)io endpoint:(NSDictionary *)endpoint
+        processes:(NSArray<NSNumber *> *)processes system:(BOOL)system output:(BOOL)output {
+    auto held = io;
+    auto open = ^{
+        @autoreleasepool {
+            OSStatus status = noErr;
+            if (endpoint) {
+                held->device = [endpoint[@"object"] unsignedIntValue];
+                if (!output) {
+                    AVAuthorizationStatus permission = [AVCaptureDevice authorizationStatusForMediaType:AVMediaTypeAudio];
+                    if (permission == AVAuthorizationStatusDenied || permission == AVAuthorizationStatusRestricted) {
+                        status = microphoneDenied;
+                    }
+                }
+            } else {
+                status = configureTap(*held, processes, system);
+            }
+            if (status == noErr) {
+                held->rate = nominalRate(held->device);
+                auto scope = output ? kAudioDevicePropertyScopeOutput : kAudioDevicePropertyScopeInput;
+                held->channels = channelCount(held->device, scope);
+                if (!held->rate || !held->channels || (!output && !floatStreams(held->device, scope))) {
+                    status = kAudioHardwareUnsupportedOperationError;
+                } else if (output) {
+                    held->outputChannels.resize(held->channels);
+                    status = startOutput(*held);
+                } else {
+                    status = held->start(capture, kAudioDevicePropertyScopeOutput);
+                }
+            }
+            held->result.store(status);
+        }
+    };
+    if (_asyncSetup) dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), open);
+    else open();
+}
+
+- (std::shared_ptr<IO>)nodeForKey:(NSString *)identifier old:(Nodes &)old ready:(Nodes &)next
+                       endpoint:(NSDictionary *)endpoint processes:(NSArray<NSNumber *> *)processes
+                         system:(BOOL)system output:(BOOL)output {
+    const auto key = utf8(identifier);
+    if (auto existing = next.find(key); existing != next.end()) return existing->second;
+    if (auto existing = old.find(key); existing != old.end()) {
+        auto io = existing->second;
+        const auto status = io->result.load();
+        bool running = status == noErr;
+        const bool retryFailed = status != noErr && status != pending &&
+            NSProcessInfo.processInfo.systemUptime - io->requestedAt > 10;
+        const bool stalled = running && callbackAge(*io) > 2.5;
+        const bool rateChanged = running && io->aggregate && nominalRate(io->device) != io->rate;
+        if (!stalled && !rateChanged && !retryFailed) {
+            next.emplace(key, io);
+            return io;
+        }
+    }
+    const bool background = _asyncSetup;
+    auto io = std::shared_ptr<IO>(new IO, [background](IO *node) {
+        if (background) {
+            dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+                if (node->close()) delete node;
+                else NSLog(@"Patch Ribbon retained an I/O context after Core Audio refused teardown.");
+            });
+        } else {
+            if (node->close()) delete node;
+        }
+    });
+    io->safeMute = _safeMute;
+    next.emplace(key, io);
+    [self beginIO:io endpoint:endpoint processes:processes system:system output:output];
+    return io;
+}
+
+- (void)drainCaptureOutput:(const std::shared_ptr<IO> &)output {
+    if (std::any_of(_drainingCaptureOutputs.begin(), _drainingCaptureOutputs.end(),
+                   [&](const auto &drain) { return drain.output == output; })) return;
+    const auto frames = property<UInt32>(output->device, kAudioDevicePropertyBufferFrameSize, 512);
+    const auto delay = property<UInt32>(output->device, kAudioDevicePropertyLatency, 0, kAudioDevicePropertyScopeOutput);
+    const auto offset = property<UInt32>(output->device, kAudioDevicePropertySafetyOffset, 0, kAudioDevicePropertyScopeOutput);
+    const double seconds = static_cast<double>(2 * frames + delay + offset) / std::max(output->rate, 1u);
+    _drainingCaptureOutputs.push_back({output, seconds});
+}
+
+- (void)rebuildWithRoutes:(NSArray<NSDictionary *> *)routes {
+    Nodes sources, outputs, outputNodes;
+    Bindings bindings;
+    std::unordered_map<IO *, FeedList> lists;
+    NSMutableDictionary *statuses = [NSMutableDictionary dictionary];
+    NSMutableDictionary *inputs = [NSMutableDictionary dictionary], *destinations = [NSMutableDictionary dictionary];
+    NSMutableDictionary *processLists = [NSMutableDictionary dictionary];
+    for (NSDictionary *d in [self endpointsForInput:YES]) inputs[d[@"id"]] = d;
+    for (NSDictionary *d in [self endpointsForInput:NO]) destinations[d[@"id"]] = d;
+
+    for (NSDictionary *route in routes) {
+        NSString *identifier = route[@"id"], *destID = route[@"destEndpointId"];
+        if (![route[@"enabled"] boolValue]) continue;
+        NSDictionary *dest = destinations[destID];
+        if (!dest) {
+            statuses[identifier] = routeError(@"waiting_output", @"The destination is disconnected.");
+            continue;
+        }
+        unsigned dstL = [route[@"destChL"] unsignedIntValue], dstR = [route[@"destChR"] unsignedIntValue];
+        unsigned dstChannels = [dest[@"channels"] unsignedIntValue];
+        if (dstChannels == 1) dstL = dstR = 0;
+        if (dstL >= dstChannels || dstR >= dstChannels) {
+            statuses[identifier] = routeError(@"channel_unavailable", @"The destination channel pair is unavailable.");
+            continue;
+        }
+
+        NSString *key = sourceKey(route);
+        bool hardware = [route[@"sourceKind"] isEqual:@"capture"];
+        bool system = [route[@"sourceKind"] isEqual:@"system"];
+        NSDictionary *input = nil;
+        NSArray *processes = nil;
+        if (hardware) {
+            input = inputs[route[@"sourceEndpointId"]];
+            if (!input) {
+                statuses[identifier] = routeError(@"retrying", @"The input device is disconnected.");
+                continue;
+            }
+            key = [@"input:" stringByAppendingString:deviceKey(input, kAudioDevicePropertyScopeInput)];
+        } else {
+            processes = processLists[key];
+            if (!processes) {
+                processes = tapProcesses(route, system);
+                processLists[key] = processes;
+            }
+            if (!processes.count) {
+                statuses[identifier] = system
+                    ? routeError(@"error", @"System Audio could not verify Patch Ribbon’s exclusion.")
+                    : routeError(@"waiting_app", @"Waiting for the app to open an audio stream.");
+                continue;
+            }
+            key = [NSString stringWithFormat:@"%@:%@", key, [processes componentsJoinedByString:@","]];
+        }
+        auto source = [self nodeForKey:key old:_sources ready:sources endpoint:input processes:processes system:system output:NO];
+        auto output = [self nodeForKey:deviceKey(dest, kAudioDevicePropertyScopeOutput) old:_outputs ready:outputs
+                              endpoint:dest processes:nil system:NO output:YES];
+        outputNodes.emplace(utf8(destID), output);
+
+        const OSStatus sourceResult = source->result.load(), outputResult = output->result.load();
+        if (sourceResult == pending || outputResult == pending) {
+            statuses[identifier] = routeError(@"retrying", @"Opening Core Audio. Check for a macOS permission prompt.");
+            continue;
+        }
+        if (sourceResult != noErr || outputResult != noErr) {
+            NSString *stage = sourceResult != noErr ? @"Capture" : @"Playback";
+            OSStatus error = sourceResult != noErr ? sourceResult : outputResult;
+            NSString *reason = error == microphoneDenied ? @"Allow Patch Ribbon in System Settings → Privacy & Security → Microphone."
+                : [NSString stringWithFormat:@"%@ could not start (%d).", stage, error];
+            statuses[identifier] = routeError(@"error", reason);
+            continue;
+        }
+
+        unsigned srcL = [route[@"srcChL"] unsignedIntValue], srcR = [route[@"srcChR"] unsignedIntValue];
+        if (source->channels == 1) srcL = srcR = 0;
+        else if ([route[@"inputMode"] isEqual:@"mono_l"]) srcR = srcL;
+        else if ([route[@"inputMode"] isEqual:@"mono_r"]) srcL = srcR;
+        if (srcL >= source->channels || srcR >= source->channels || dstL >= output->channels || dstR >= output->channels) {
+            statuses[identifier] = routeError(@"channel_unavailable", @"The selected channel pair is unavailable.");
+            continue;
+        }
+        if (source->rate > 4.0 * output->rate || output->rate > 4.0 * source->rate) {
+            statuses[identifier] = routeError(@"error", @"This pair of sample rates is outside the supported conversion range.");
+            continue;
+        }
+
+        auto old = _bindings.find(utf8(identifier));
+        Binding binding{source, output, nullptr, hardware};
+        if (old != _bindings.end() && old->second.source == source && old->second.output == output) {
+            const auto &f = old->second.feed;
+            if (f->srcL == srcL && f->srcR == srcR && f->dstL == dstL && f->dstR == dstR) binding = old->second;
+        }
+        if (!binding.feed) {
+            auto f = std::make_shared<Feed>();
+            f->srcL = srcL;
+            f->srcR = srcR;
+            f->dstL = dstL;
+            f->dstR = dstR;
+            f->resampler.configure(source->rate, output->rate);
+            f->antiAlias.configure(source->rate, output->rate);
+            f->hardSilence.store(hardware);
+            binding.feed = std::move(f);
+        }
+        lists[source.get()].push_back(binding.feed);
+        lists[output.get()].push_back(binding.feed);
+        bindings.emplace(utf8(identifier), std::move(binding));
+        statuses[identifier] = @{@"sampleRate": @(output->rate), @"bufferFrames": dest[@"bufferFrames"],
+            @"srcChL": @(srcL), @"srcChR": @(srcR), @"destChL": @(dstL), @"destChR": @(dstR)};
+    }
+
+    for (auto &[id, binding] : _bindings) {
+        auto replacement = bindings.find(id);
+        if (replacement != bindings.end() && binding.feed == replacement->second.feed) continue;
+        binding.feed->retired.store(true);
+        if (binding.capture && binding.allowed) [self drainCaptureOutput:binding.output];
+    }
+    for (auto &[key, io] : _sources) if (!sources.contains(key) || sources.at(key) != io) io->publish({});
+    for (auto &[key, io] : _outputs) if (!outputs.contains(key) || outputs.at(key) != io) io->publish({});
+    for (auto &[key, io] : sources) {
+        auto list = lists.find(io.get());
+        io->publish(list != lists.end() ? list->second : emptyFeeds);
+    }
+    for (auto &[key, io] : outputs) {
+        auto list = lists.find(io.get());
+        io->publish(list != lists.end() ? list->second : emptyFeeds);
+    }
+    _bindings = std::move(bindings);
+    _sources = std::move(sources);
+    _outputs = std::move(outputs);
+    _outputNodes = std::move(outputNodes);
+    _statuses = statuses;
+    [self updateMixWithRoutes:routes];
+}
+
+- (void)updateMixWithRoutes:(NSArray<NSDictionary *> *)routes {
+    NSMutableSet *soloed = [NSMutableSet set];
+    for (NSDictionary *route in routes) {
+        auto item = _bindings.find(utf8(route[@"id"]));
+        if (item == _bindings.end()) continue;
+        auto &binding = item->second;
+        if (binding.capture && binding.allowed && [route[@"muted"] boolValue]) {
+            binding.feed->hardSilence.store(true);
+            binding.allowed = false;
+            [self drainCaptureOutput:binding.output];
+        }
+        if ([route[@"solo"] boolValue] && ![route[@"muted"] boolValue]) [soloed addObject:route[@"destEndpointId"]];
+    }
+    NSTimeInterval now = NSProcessInfo.processInfo.systemUptime;
+    std::erase_if(_drainingCaptureOutputs, [&](const auto &drain) {
+        if (drain.output->callbacks.load() != 0) return false;
+        _captureBarrierUntil = std::max(_captureBarrierUntil, now + drain.tailSeconds);
+        return true;
+    });
+    const bool transitioning = !_drainingCaptureOutputs.empty() || now < _captureBarrierUntil;
+
+    for (NSDictionary *route in routes) {
+        auto item = _bindings.find(utf8(route[@"id"]));
+        if (item == _bindings.end()) continue;
+        auto &binding = item->second;
+        auto &feed = *binding.feed;
+        const bool soloSuppressed = [soloed containsObject:route[@"destEndpointId"]] && ![route[@"solo"] boolValue];
+        const bool muted = [route[@"muted"] boolValue];
+        if (binding.capture && !muted && !binding.allowed && !transitioning) {
+            binding.allowed = true;
+            feed.hardSilence.store(false);
+        }
+        const bool audible = !muted && !soloSuppressed && (!binding.capture || binding.allowed);
+        const float gain = [route[@"gainDb"] floatValue];
+        feed.targetGain.store(audible ? std::pow(10.0f, std::clamp(clean(gain), -90.0f, 18.0f) / 20.0f) : 0);
+        feed.soloSuppressed.store(soloSuppressed, std::memory_order_relaxed);
+        feed.swap.store([route[@"swapLR"] boolValue]);
+        feed.mono.store([route[@"mono"] boolValue]);
+    }
+}
+
+- (NSDictionary *)statusForRoute:(NSString *)identifier {
+    NSMutableDictionary *status = [_statuses[identifier] mutableCopy] ?: [NSMutableDictionary dictionary];
+    if (auto item = _bindings.find(utf8(identifier)); item != _bindings.end()) {
+        const auto &binding = item->second;
+        const auto &feed = *binding.feed;
+        const bool sourceStale = callbackAge(*binding.source) > 2.5;
+        const bool outputStale = callbackAge(*binding.output) > 2.5;
+        const bool inputSignal = feed.input.left.load() > 0.00001f || feed.input.right.load() > 0.00001f;
+        status[@"sourceState"] = sourceStale ? @"retrying" : inputSignal ? @"running" : @"no_signal";
+        status[@"destState"] = outputStale ? @"retrying" : @"running";
+        status[@"state"] = sourceStale || outputStale ? @"retrying" : status[@"sourceState"];
+        if (sourceStale || outputStale) status[@"reason"] = sourceStale
+            ? @"Waiting for Core Audio capture to recover." : @"Waiting for Core Audio playback to recover.";
+        status[@"measuredFillFrames"] = @(feed.fill.load());
+        double rate = [status[@"sampleRate"] doubleValue];
+        status[@"latencyMs"] = @(rate ? 1000.0 * feed.fill.load() / rate : 0);
+        status[@"underruns"] = @(feed.underruns.load());
+        status[@"overruns"] = @(feed.overruns.load());
+        status[@"hardResets"] = @(feed.resets.load());
+        status[@"driftPpm"] = @(feed.drift.load());
+        status[@"clipped"] = @(feed.clipped.load());
+        status[@"soloSuppressed"] = @(feed.soloSuppressed.load());
+    }
+    return status;
+}
+
+- (NSDictionary *)meters {
+    NSMutableDictionary *routes = [NSMutableDictionary dictionary], *dests = [NSMutableDictionary dictionary];
+    for (const auto &[id, binding] : _bindings) {
+        const auto &feed = *binding.feed;
+        const bool input = callbackAge(*binding.source) <= 2.5, output = callbackAge(*binding.output) <= 2.5;
+        routes[@(id.c_str())] = @[@(input ? feed.input.left.load() : 0), @(input ? feed.input.right.load() : 0),
+            @(output ? feed.output.left.load() : 0), @(output ? feed.output.right.load() : 0),
+            @(output ? feed.output.rmsL.load() : 0), @(output ? feed.output.rmsR.load() : 0), @(feed.clipped.load()),
+            @(input ? feed.input.rmsL.load() : 0), @(input ? feed.input.rmsR.load() : 0)];
+    }
+    for (const auto &[id, io] : _outputNodes) {
+        const bool live = io->result.load() == noErr && callbackAge(*io) <= 2.5;
+        dests[@(id.c_str())] = @[@(live ? io->output.left.load() : 0), @(live ? io->output.right.load() : 0),
+            @(live ? io->output.rmsL.load() : 0), @(live ? io->output.rmsR.load() : 0), @(io->clipped.load())];
+    }
+    return @{@"routes": routes, @"dests": dests, @"apps": @{}};
+}
+
+#ifdef PATCH_RIBBON_VERIFY
++ (BOOL)verifyCallbackMix { return ::verifyCallbackMix(); }
++ (NSDictionary *)verifyPlayback:(NSDictionary *)endpoint {
+    IO output;
+    auto muted = std::make_shared<std::atomic<bool>>(true);
+    output.device = [endpoint[@"object"] unsignedIntValue];
+    output.channels = [endpoint[@"channels"] unsignedIntValue];
+    output.rate = [endpoint[@"sampleRate"] unsignedIntValue];
+    output.outputChannels.resize(output.channels);
+    output.safeMute = muted;
+    OSStatus status = startOutput(output);
+    if (status != noErr) return @{@"error": @(status)};
+    unsigned frames = 0;
+    auto end = NSProcessInfo.processInfo.systemUptime + 2;
+    while (NSProcessInfo.processInfo.systemUptime < end && frames < output.rate / 4) {
+        StereoFrame sample;
+        while (output.probe.popOne(sample)) {
+            if (sample.left != 0 || sample.right != 0) return @{@"unexpectedSignal": @YES};
+            ++frames;
+        }
+        [NSThread sleepForTimeInterval:0.005];
+    }
+    return @{@"frames": @(frames)};
+}
+- (NSDictionary *)outputProbeInfo:(NSString *)uid {
+    auto output = _outputNodes.find(utf8(uid));
+    if (output == _outputNodes.end()) return @{};
+    const auto &io = *output->second;
+    return @{@"frames": @(io.probeFrames.load()), @"overruns": @(io.probeOverruns.load()),
+        @"lastCallback": @(io.lastCallback.load()), @"clockGaps": @(io.clockGaps.load())};
+}
+- (BOOL)takeOutput:(NSString *)uid left:(float *)left right:(float *)right {
+    auto output = _outputNodes.find(utf8(uid));
+    StereoFrame sample;
+    if (output == _outputNodes.end() || !output->second->probe.popOne(sample)) return NO;
+    *left = sample.left;
+    *right = sample.right;
+    return YES;
+}
+#endif
+
+- (void)clearClips {
+    for (auto &[id, binding] : _bindings) binding.feed->clipped.store(false);
+    for (auto &[id, io] : _outputs) io->clipped.store(false);
+}
+@end

@@ -4,7 +4,7 @@
   <img src="assets/patch-ribbon-hero.jpg" alt="Patch Ribbon brushed basalt audio patchbay faceplate with Aqua Splash VFD meter and patch ribbon" width="100%" />
 </p>
 
-Patch Ribbon is a native Windows 11 (with macOS native build in progress) desktop audio router built around a C++20 multi-route WASAPI graph engine (`48 kHz` 32-bit float, MMCSS `Pro Audio` priority) and a hardware-inspired VFD desktop interface hosted in native Microsoft Edge WebView2.
+Patch Ribbon is a native desktop audio router for Windows 11 and macOS. Its hardware-inspired VFD interface uses WebView2 on Windows and WKWebView on macOS. The two hosts share the React interface, routing protocol, brand assets, and C++20 stereo DSP.
 
 <p align="center">
   <img src="reports/patch-ribbon-v03-live.png" alt="Patch Ribbon v0.3 live desktop workspace" width="100%" />
@@ -36,6 +36,36 @@ cmake --build build --config Release
 # 3. Launch Patch Ribbon
 .\build\Release\PatchRibbon.exe
 ```
+
+## Build and run on macOS
+
+<p align="center">
+  <img src="reports/patch-ribbon-macos-live.jpg" alt="Patch Ribbon running on macOS with the Simple view and live Core Audio devices" width="100%" />
+</p>
+
+The build targets macOS 14.2 or later and uses the host architecture. Live verification was on an Apple silicon Mac mini running macOS 27.2.1. Build with Xcode or Command Line Tools and Node.js 20 or later.
+
+```sh
+npm ci --prefix ui
+./macos/build.sh
+open "build/macos/Patch Ribbon.app"
+```
+
+Route a running app or System Audio with Core Audio process taps, or select a hardware capture input. Process taps keep original playback active. Choose a separate destination to avoid double monitoring. macOS asks for audio recording or microphone access when you first use a source that needs it.
+
+The app restores saved routes in Safe Mute, with state saved under `~/Library/Application Support/PatchRibbon/state.json`. A disconnected output stays selected until you choose a replacement. Capture and System Audio routes start muted. Feedback protection covers device paths Patch Ribbon can identify, including Core Audio aggregate members. Close the window to keep routes running in the menu bar. Press **Control+Option+Shift+M** to toggle Safe Mute globally or use the menu-bar item.
+
+Run deterministic state and audio callback tests with `./macos/verify.sh`. Use `./macos/verify.sh output "Mac mini Speakers"` to confirm the device renders silent frames with Safe Mute engaged. Close Patch Ribbon before running the live verifier. It needs two stereo outputs and macOS recording permission for Patch Ribbon Verify. Opening a duplex device such as Omnibus A can also require microphone permission. It plays short stereo test tones on the donor and samples Patch Ribbon’s destination render callback immediately before it returns the mixed PCM to Core Audio.
+
+```sh
+open -n -W -a "$PWD/build/macos/Patch Ribbon Verify.app" \
+  --stdout "$PWD/build/macos/live.log" --stderr "$PWD/build/macos/live-error.log" \
+  --args live "Mac mini Speakers" "Omnibus A"
+```
+
+The `live` mode uses distinct application bundle identities. Run with `live-pid` for the process-ID control. The [Mac verification log](reports/patch-ribbon-macos-dft.log) records stereo isolation, summing, continuity through route edits, and Safe Mute at the destination render callback. Independent receiving-app capture, physical playback, and sleep/wake recovery are outside these results.
+
+By default the build is signed ad hoc for local testing. Set `PATCH_RIBBON_SIGN_IDENTITY` to an available Developer ID Application identity to enable hardened-runtime signing for the app bundle.
 
 ## Unit tests, console utility & automated DFT audio verification
 

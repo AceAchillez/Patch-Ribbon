@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useState } from 'react';
 import { AppWindow, Globe, Layers, Mic, SlidersHorizontal } from 'lucide-react';
 import { bridge } from '../bridge';
+import { inputPairs } from '../macRouting';
 import type { AudioApp, AudioEndpoint, InputChannelMode, RouteItem } from '../types';
 
 interface MatrixViewProps {
@@ -473,6 +474,20 @@ export function MatrixView({
                 </button>
               </div>
 
+              {bridge.isMac() && inspected.sourceKind === 'capture' && (
+                <select className="select-compact" aria-label="Source channel pair"
+                  value={`${inspected.srcChL}-${inspected.srcChR}`}
+                  onChange={(e) => {
+                    const [srcChL, srcChR] = e.target.value.split('-').map(Number);
+                    bridge.updateRoute(inspected.id, { srcChL, srcChR });
+                  }}>
+                  {inputPairs(inputs.find((i) => i.id === inspected.sourceEndpointId), inspected).map(({ left, right }) => (
+                    <option key={`${left}-${right}`} value={`${left}-${right}`}>
+                      {left === right ? `Input ${left + 1}` : `Input ${left + 1}–${right + 1}`}
+                    </option>
+                  ))}
+                </select>
+              )}
               {inspected.sourceKind === 'capture' && (
                 <select
                   className="select-compact"
@@ -484,9 +499,9 @@ export function MatrixView({
                     })
                   }
                 >
-                  <option value="stereo">Input Ch 1–2 Stereo</option>
-                  <option value="mono_l">Input Ch 1 Mono → L+R</option>
-                  <option value="mono_r">Input Ch 2 Mono → L+R</option>
+                  <option value="stereo">Stereo pair</option>
+                  <option value="mono_l">Left channel mono</option>
+                  <option value="mono_r">Right channel mono</option>
                 </select>
               )}
 

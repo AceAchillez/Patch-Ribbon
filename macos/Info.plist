@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleExecutable</key><string>PatchRibbon</string>
+    <key>CFBundleIdentifier</key><string>com.aceachillez.patchribbon</string>
+    <key>CFBundleName</key><string>Patch Ribbon</string>
+    <key>CFBundleDisplayName</key><string>Patch Ribbon</string>
+    <key>CFBundleIconFile</key><string>PatchRibbon.icns</string>
+    <key>CFBundlePackageType</key><string>APPL</string>
+    <key>CFBundleShortVersionString</key><string>0.3.0</string>
+    <key>CFBundleVersion</key><string>1</string>
+    <key>LSMinimumSystemVersion</key><string>14.2</string>
+    <key>NSHighResolutionCapable</key><true/>
+    <key>NSAudioCaptureUsageDescription</key>
+    <string>Patch Ribbon captures the application or system audio you select as a routing source.</string>
+    <key>NSMicrophoneUsageDescription</key>
+    <string>Patch Ribbon uses the hardware inputs you select as routing sources.</string>
+</dict>
+</plist>

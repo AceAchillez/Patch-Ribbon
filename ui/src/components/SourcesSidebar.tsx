@@ -8,6 +8,7 @@ interface SourcesSidebarProps {
   inputs: AudioEndpoint[];
   routes: RouteItem[];
   targetOutput: AudioEndpoint | undefined;
+  outputForApp: (app: AudioApp) => AudioEndpoint | undefined;
   onQuickAddApp: (app: AudioApp) => void;
   onQuickAddInput: (input: AudioEndpoint) => void;
   onQuickAddSystem: () => void;
@@ -18,6 +19,7 @@ export function SourcesSidebar({
   inputs,
   routes,
   targetOutput,
+  outputForApp,
   onQuickAddApp,
   onQuickAddInput,
   onQuickAddSystem,
@@ -61,6 +63,7 @@ export function SourcesSidebar({
   const systemRouted = routes.some((r) => r.sourceKind === 'system');
 
   const renderAppRow = (app: AudioApp, isIdle: boolean) => {
+    const appOutput = outputForApp(app);
     const pk = livePeaks[app.pid] ?? 0;
     const pct = Math.min(100, Math.round(Math.pow(pk, 0.55) * 100));
     const isRouted = routedKeys.has(app.identityKey) || routedKeys.has(String(app.pid));
@@ -83,7 +86,7 @@ export function SourcesSidebar({
             }),
           );
         }}
-        title={`${app.name} (${app.exe} · ${app.streamCount} stream${app.streamCount === 1 ? '' : 's'})\nCurrent Windows output: ${app.endpoint}`}
+        title={`${app.name} (${app.exe} · ${app.streamCount} stream${app.streamCount === 1 ? '' : 's'})\nCurrent ${bridge.isMac() ? 'macOS' : 'Windows'} output: ${app.endpoint}`}
       >
         <div className="source-icon">
           {icon ? <img src={icon} alt="" /> : <AppWindow size={14} />}
@@ -106,13 +109,13 @@ export function SourcesSidebar({
         </div>
         <button
           className="btn-route-add"
-          aria-label={`Route ${app.name} to ${targetOutput?.name ?? 'output'}`}
+          aria-label={`Route ${app.name} to ${appOutput?.name ?? 'output'}`}
           title={
-            targetOutput
-              ? `Route ${app.name} → ${targetOutput.name}`
+            appOutput
+              ? `Route ${app.name} → ${appOutput.name}`
               : 'No output device available'
           }
-          disabled={!targetOutput}
+          disabled={!appOutput}
           onClick={() => onQuickAddApp(app)}
         >
           <Plus size={13} />
@@ -184,7 +187,7 @@ export function SourcesSidebar({
                   JSON.stringify({ sourceKind: 'system', sourceName: 'System Audio (All Apps)' }),
                 );
               }}
-              title="Captures all Windows desktop audio except Patch Ribbon (starts muted to prevent feedback)"
+              title={`Captures ${bridge.isMac() ? 'macOS' : 'Windows'} desktop audio except Patch Ribbon (starts muted to prevent feedback)`}
             >
               <div className="source-icon">
                 <Globe size={14} />
@@ -262,7 +265,7 @@ export function SourcesSidebar({
             </div>
             {filteredInputs.length === 0 ? (
               <div style={{ padding: '6px 5px', fontSize: 11.5, color: 'var(--text-muted)' }}>
-                No active Windows capture devices found.
+                No active {bridge.isMac() ? 'macOS' : 'Windows'} capture devices found.
               </div>
             ) : (
               filteredInputs.map((inp) => {

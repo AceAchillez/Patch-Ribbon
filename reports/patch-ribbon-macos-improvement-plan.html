@@ -1,0 +1,145 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Patch Ribbon macOS improvement plan</title>
+<style>
+body { color: var(--foreground, #eeeae4); font: 15px/1.55 system-ui, sans-serif; margin: 0; }
+html { color-scheme: dark; }
+main { max-width: 61rem; margin: 2rem auto; }
+@media (max-width: 65rem) { main { margin: 1rem; } }
+h1 { font-size: clamp(1.8rem, 5vw, 3.1rem); line-height: 1.05; margin: .3rem 0 .9rem; }
+h2 { font-size: 1.25rem; margin-top: 2rem; }
+p { margin: .65rem 0; }
+small, .sub { color: var(--muted-foreground, #bcb7ae); }
+a, .accent { color: var(--primary, #85ced1); }
+.pill { display: inline-block; padding: .2rem .5rem; border: 1px solid currentColor; border-radius: .35rem; color: var(--warning, #d8a64e); }
+table { width: 100%; border-collapse: collapse; text-align: left; }
+th, td { vertical-align: top; border-bottom: 1px solid var(--border, #504b46); padding: .55rem; }
+th { font-size: .85rem; }
+details { margin: .65rem 0; padding: .65rem .85rem; border: 1px solid var(--border, #504b46); border-radius: .5rem; background: var(--card, #242320); }
+summary { cursor: pointer; font-weight: 650; }
+ul, ol { padding-left: 1.4rem; }
+li { margin: .35rem 0; }
+.checks { list-style: none; padding: 0; }
+.checks label { display: flex; gap: .55rem; align-items: baseline; cursor: pointer; }
+input { accent-color: #85ced1; }
+code { overflow-wrap: anywhere; }
+progress { display: block; width: 100%; margin: .5rem 0; accent-color: #85ced1; }
+@media print { details { break-inside: avoid; } }
+</style>
+</head>
+<body>
+<main>
+<header>
+<p class="pill" id="version">v2 · Implemented and tested on the Mac mini</p>
+<h1>Patch Ribbon macOS improvement plan</h1>
+<p>The baseline passes native build, unit checks, live UI inspection, and process-tap isolation and summing at 48 kHz. Fix feedback prevention and route continuity before publishing the Mac port.</p>
+</header>
+
+<section aria-labelledby="baseline">
+<h2 id="baseline">Observed baseline</h2>
+<ul>
+<li>Two live source processes played to Mac mini Speakers. The process taps fed Omnibus A’s render callback at 48 kHz with 512-frame buffers. Each expected tone measured 0.057–0.060 amplitude, unwanted tones rounded to zero at six decimal places, and both routes reported zero underruns and overruns. The probe sampled render PCM before Core Audio delivered it to the device. The exercised selectors were PIDs. <a href="https://github.com/AceAchillez/Patch-Ribbon">Project repository</a></li>
+<li>Mock routes reproduced a loop after resuming a paused return. Both legs ended enabled and unmuted. No audio devices were opened for the reproduction.</li>
+<li>In a synthetic 96 → 48 kHz run, a unit-amplitude 30 kHz source produced output RMS of 0.70654. The current sinc table let out-of-band energy through nearly unattenuated.</li>
+<li>Core Audio translated this process’s PID to its audio object before it started a stream on the test Mac. The system tap must still fail closed if the lookup fails elsewhere.</li>
+</ul>
+</section>
+
+<section aria-labelledby="priorities">
+<h2 id="priorities">Consensus and priorities</h2>
+<table>
+<thead><tr><th>Priority</th><th>Change</th><th>Review evidence</th></tr></thead>
+<tbody>
+<tr><td>P0</td><td>Enforce feedback protection before any route set becomes audible.</td><td>Both reviewers found enable and unmute bypasses. The mock reproduction confirmed one.</td></tr>
+<tr><td>P0</td><td>Preserve unaffected I/O when inventory or route structure changes.</td><td>Both found that unrelated events tear down healthy routes. Consent can extend an interruption indefinitely.</td></tr>
+<tr><td>P1</td><td>Recover stopped callbacks and qualify sample-rate conversion.</td><td>The current test covers matching rates. A clock or route stall can leave stale meters.</td></tr>
+<tr><td>P1</td><td>Bind capture to stable identities, validate the global exclusion, and show permission diagnostics.</td><td>Both found identity problems. The first live test required system-audio consent and the duplex destination requested microphone consent.</td></tr>
+<tr><td>P1</td><td>Protect explicit device selections, expose channel pairs, and enforce single-instance ownership.</td><td>Both flagged default-output duplication. One identified silent fallback, mono geometry errors, and a simultaneous Safe Mute boundary.</td></tr>
+<tr><td>P2</td><td>Polish macOS menus, meters, compact layout, and app discovery labels.</td><td>Both identified information and usability issues in the Mac UI.</td></tr>
+</tbody>
+</table>
+</section>
+
+<section aria-labelledby="work">
+<h2 id="work">Implementation order</h2>
+<details open><summary>1. Sound safety and ownership</summary>
+<ul>
+<li>Validate the proposed audible graph after route mutations, restore, scene recall, Undo, and endpoint changes. Expand aggregate membership and compare identifiable device paths before publishing gain. Separate the engine’s feedback block from user mute intent. Gate retired paths and wait until their in-flight output callbacks and queued audio have cleared before enabling a conflicting edge. Keep accepted edges in stable order, evaluate a changed edge last, and mute the edge that would close a loop. Consider capture edges eligible regardless of Solo so toggling Solo cannot expose a hidden cycle. Keep the global System Audio route fail-closed unless the HAL resolves an exact self-exclusion object.</li>
+<li>Take a per-user exclusive lock before touching persistence, registering Safe Mute, or opening audio. Activate the incumbent on duplicate launches. Keep state from a disabled restore available for opt-in recovery and avoid overwriting it when unrelated settings change.</li>
+</ul>
+</details>
+<details open><summary>2. Core Audio graph reconciliation and recovery</summary>
+<ul>
+<li>Diff referenced endpoint geometry and identity membership. Default designation and buffer size remain presentation fields, unless a buffer change puts a node outside a supported bound. Key I/O by device object ID and stream geometry, or by exact tap process membership. Reuse only healthy nodes and preserve one producer and consumer per ring. Preserve live feed queues for unchanged source/destination pairs.</li>
+<li>Open and close affected nodes off the UI queue, independently so a pending consent dialog cannot hold up another node. Prepare feed lists off the real-time path and publish immutable lists atomically. Keep graph metadata on one control thread. Reclaim retired lists after their readers leave, or after confirmed teardown for a stopped callback. Apply one Safe Mute state across all outputs. A waiting or failed setup affects its own routes. A newer command must supersede an unfinished setup without briefly opening removed routes.</li>
+<li>Track callback heartbeats and stop signals. Clear stale meters, distinguish source from destination health, and retry failed nodes with bounded backoff. Exercise affected-route rebuilds without changing persistent state or device defaults.</li>
+</ul>
+</details>
+<details><summary>3. Source identity, stream format, and verification</summary>
+<ul>
+<li>Resolve bundled helper paths inside an app to the enclosing app. Treat shared WebKit helpers as shared. Verify unbundled process identity with PID plus start time and invalidate legacy PID routes on load. Compare exact process-object membership. Require a verified process lifetime for unbundled sources. Leave shared WebKit audio clearly labeled when the HAL cannot attribute it to one app.</li>
+<li>Check native microphone authorization where it applies and distinguish an expected signal that stays silent from a confirmed authorization error. Keep permissions user-controlled.</li>
+<li>Add a ratio-dependent low-pass stage for downsampling on macOS, with coefficients set before callback use. Preserve shared Windows DSP behavior. Preserve the equal-rate table, define 96 → 48 rejection and passband thresholds, and verify input pair selection, stereo-to-mono gain, and the limiter with deterministic signals. Exercise identity-based tap selection with two fixture bundles that have distinct identifiers. Check the system tap excludes this process by translating its current PID and refusing setup on failure.</li>
+</ul>
+</details>
+<details><summary>4. Routing controls and macOS behavior</summary>
+<ul>
+<li>Preserve the explicitly selected destination when it disconnects. Keep Quick Patch unavailable for that destination until the user chooses a replacement. Suggest an alternate output for an app’s first route and communicate double monitoring before creation. Keep Windows behavior where the shared UI can preserve it.</li>
+<li>Expose hardware source pairs and map mono endpoints to their valid channel index. Make exact duplicate adds idempotent. Add standard macOS editing and window commands, keep Safe Mute reachable at minimum window width, and label the actual meter measurement points.</li>
+<li>Support opt-in Developer ID signing with hardened runtime and the audio-input entitlement. Keep local ad-hoc builds available. Defer notarization, permission resets, native conversion for unsupported hardware PCM formats, and a long live soak to distribution validation. Describe uncertain tap silence as unconfirmed rather than reporting permission denial without evidence. A WebKit content failure keeps Safe Mute available through the native menu.</li>
+</ul>
+</details>
+</section>
+
+<section aria-labelledby="verification">
+<h2 id="verification">Verification gates</h2>
+<p id="progressText" aria-live="polite">0 of 6 checks marked</p>
+<progress id="completion" value="0" max="6" aria-label="Verification completion"></progress>
+<ul class="checks">
+<li><label><input type="checkbox"><span><strong>UNIT</strong> · Loop closing through enable, unmute, recall, and Undo stays muted. Missing self identity never opens a global tap.</span></label></li>
+<li><label><input type="checkbox"><span><strong>UNIT</strong> · Cover graph replacement, generation races, ownership, process identity expiry, mono and multichannel routing, limiter, and downsample rejection.</span></label></li>
+<li><label><input type="checkbox"><span><strong>LIVE</strong> · Re-run <code>./macos/verify.sh</code> and the documented two-device DFT with identity-based and PID controls, exact endpoint metadata, a minimum 30 dB relative isolation, and a strong-signal limiter check. Preserve the render-PCM result separately from an independent receiving endpoint.</span></label></li>
+<li><label><input type="checkbox"><span><strong>LIVE</strong> · Check timestamped callback PCM, probe drops, and route health through unrelated changes, blocked startup, and stop. Check Safe Mute with an audible feed and require silence after the measured callback and ramp budget. List the exact scope of the playback or loopback verification.</span></label></li>
+<li><label><input type="checkbox"><span><strong>BUILD</strong> · Run the Mac build and verifier, the shared UI build, and Windows verification for any shared DSP changes or explicitly record where it could not run.</span></label></li>
+<li><label><input type="checkbox"><span><strong>VISUAL</strong> · Inspect the native UI at normal and minimum widths with populated scenes, device loss, and the new channel controls.</span></label></li>
+</ul>
+</section>
+
+<section aria-labelledby="results">
+<h2 id="results">Source milestone results</h2>
+<ul>
+<li>The native build, shared UI build, deterministic verifier, and native Safe Mute command round trip passed. The Mac UI preferred Omnibus A over the original output during this inspection, and Safe Mute stayed visible in the compact window.</li>
+<li>Both the app-identity and PID-control runs passed stereo isolation and summing. Each sampled 24,064 continuous destination frames through a route removal and add, with zero near-zero runs and no additional probe drops or clock discontinuities. Each measured exact output silence after the 1,744-frame Safe Mute budget.</li>
+<li>Deterministic tests covered feedback protection on enable, unmute, Undo, and scene recall, mixed-rate stopband rejection, workspace ownership, and persistence recovery. The native runtime was macOS 27.2.1 on Apple silicon. <a href="patch-ribbon-macos-dft.log">Mac verification log</a></li>
+<li>The shared Windows C++ engine was outside these changes. The shared UI compiled. A Windows desktop run, independent receiving-app or physical playback, live device-loss and sleep/wake cases, full compact-layout scene coverage, and a long soak remain open.</li>
+</ul>
+</section>
+
+<section aria-labelledby="limits">
+<h2 id="limits">Scope and remaining external checks</h2>
+<p>This milestone ships the macOS source alongside Windows. Hardware loopback beyond the render measurement, older macOS releases, a signed/notarized distribution artifact, and a sustained live soak need separate evidence before claiming them. The review must decide whether any of those checks are a prerequisite for this source milestone. The plan does not require changing default devices, resetting permissions, installing drivers, or recording unrelated audio.</p>
+<p class="sub">Independent audits</p>
+<ul>
+<li><a href="t3-thread://v2/779e3128-3538-407e-820a-ad9474951f56/thread:delegated-task:command%3Amcp%3A3a0a5ee6-1535-40e0-bd41-56e75063a7dc%3Adelegate-task%3A296e2751-e703-4a9e-aa4a-d3147d6d489c">Review macOS Patch Ribbon with Sol</a></li>
+<li><a href="t3-thread://v2/779e3128-3538-407e-820a-ad9474951f56/thread:delegated-task:command%3Amcp%3A3a0a5ee6-1535-40e0-bd41-56e75063a7dc%3Adelegate-task%3A7d8bb0bc-03c4-4d6f-9558-f10fd9158ed6">Review macOS Patch Ribbon with Opus</a></li>
+<li><a href="t3-thread://v2/779e3128-3538-407e-820a-ad9474951f56/thread:delegated-task:command%3Amcp%3A3a0a5ee6-1535-40e0-bd41-56e75063a7dc%3Adelegate-task%3A7429d2a7-7136-475c-9ddf-076b0233d020">Critique the macOS revision plan with Sol</a></li>
+<li><a href="t3-thread://v2/779e3128-3538-407e-820a-ad9474951f56/thread:delegated-task:command%3Amcp%3A3a0a5ee6-1535-40e0-bd41-56e75063a7dc%3Adelegate-task%3Aa4e9d9d9-a7df-44d3-bb45-fff049abf5dd">Critique the macOS revision plan with Opus</a></li>
+</ul>
+</section>
+</main>
+<script>
+const checks = [...document.querySelectorAll('.checks input')];
+const state = document.querySelector('#completion');
+const label = document.querySelector('#progressText');
+function update() {
+  state.value = checks.filter(check => check.checked).length;
+  label.textContent = state.value + ' of ' + checks.length + ' checks marked';
+}
+for (const check of checks) check.addEventListener('change', update);
+update();
+</script>
+</body>
+</html>

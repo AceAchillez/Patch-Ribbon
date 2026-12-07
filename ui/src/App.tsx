@@ -10,6 +10,7 @@ import {
   Trash2,
 } from 'lucide-react';
 import { bridge } from './bridge';
+import { macDestination } from './macRouting';
 import { MatrixView } from './components/MatrixView';
 import { SimpleView } from './components/SimpleView';
 import { SourcesSidebar } from './components/SourcesSidebar';
@@ -77,28 +78,31 @@ export function App() {
         return;
       }
       if (e.target instanceof HTMLInputElement || e.target instanceof HTMLSelectElement) return;
-      if (e.ctrlKey && !e.shiftKey && e.key.toLowerCase() === 'z') {
+      const mac = bridge.isMac();
+      const muteKey = mac ? e.code === 'KeyM' : e.key.toLowerCase() === 'm';
+      const sceneKey = mac ? e.code.replace(/^Digit/, '') : e.key;
+      if ((mac ? e.metaKey : e.ctrlKey) && !e.shiftKey && e.key.toLowerCase() === 'z') {
         if (state.canUndo) {
           e.preventDefault();
           bridge.undo();
           setToastMsg(null);
         }
-      } else if (e.altKey && e.key.toLowerCase() === 'm') {
+      } else if (e.altKey && muteKey) {
         e.preventDefault();
         bridge.setPanicMute(!state.panicMute);
       } else if (e.ctrlKey && e.key.toLowerCase() === 'm') {
         e.preventDefault();
         setMode((m) => (m === 'simple' ? 'matrix' : 'simple'));
-      } else if (e.altKey && e.key >= '1' && e.key <= '6') {
-        const slot = Number(e.key);
+      } else if (e.altKey && /^[1-6]$/.test(sceneKey)) {
+        const slot = Number(sceneKey);
         const snap = state.snapshots.find((s) => s.slot === slot);
         if (snap?.populated) {
           e.preventDefault();
           bridge.recallSnapshot(slot);
           triggerUndoToast(`Recalled ${snap.name}`);
         }
-      } else if (e.ctrlKey && e.shiftKey && e.key >= '1' && e.key <= '6') {
-        const slot = Number(e.key);
+      } else if (e.ctrlKey && e.shiftKey && /^[1-6]$/.test(sceneKey)) {
+        const slot = Number(sceneKey);
         const snap = state.snapshots.find((s) => s.slot === slot);
         if (snap) {
           e.preventDefault();
@@ -112,6 +116,7 @@ export function App() {
   }, [state.canUndo, state.panicMute, state.snapshots, triggerUndoToast]);
 
   const targetOutput = useMemo(() => {
+    if (bridge.isMac()) return macDestination(state.outputs, lastDestId);
     if (lastDestId && state.outputs.some((o) => o.id === lastDestId)) {
       return state.outputs.find((o) => o.id === lastDestId);
     }
@@ -129,16 +134,21 @@ export function App() {
   const anyClip =
     state.routes.some((r) => r.clipped) || state.outputs.some((o) => Boolean(o.busClipped));
 
+  const outputForApp = (app: AudioApp) => bridge.isMac()
+    ? macDestination(state.outputs, lastDestId, app.endpointId)
+    : targetOutput;
+
   const handleQuickAddApp = (app: AudioApp) => {
-    if (!targetOutput) return;
+    const output = outputForApp(app);
+    if (!output) return;
     bridge.addRoute({
       sourceKind: 'app',
       sourcePid: app.pid,
       sourceExe: app.exe,
       sourceIdentityKey: app.identityKey,
       sourceName: app.name,
-      destEndpointId: targetOutput.id,
-      destName: targetOutput.name,
+      destEndpointId: output.id,
+      destName: output.name,
     });
   };
 
@@ -169,7 +179,7 @@ export function App() {
   };
 
   return (
-    <div className={`app-shell ${state.panicMute ? 'safe-muted' : ''}`}>
+    <div className={`app-shell ${bridge.isMac() ? 'mac' : ''} ${state.panicMute ? 'safe-muted' : ''}`}>
       {/* Top Studio Console Bar */}
       <header className="topbar">
         <div className="topbar-left">
@@ -207,9 +217,6 @@ export function App() {
             <span className="snap-label">Scenes</span>
             {state.snapshots.map((slot) => {
               const isActive = state.activeSceneSlot === slot.slot;
-              const label = slot.populated
-                ? `${slot.slot}:${slot.name.slice(0, 8)}`
-                : `${slot.slot}`;
               return (
                 <button
                   key={slot.slot}
@@ -238,7 +245,7 @@ export function App() {
                     openSnapEditor(slot);
                   }}
                 >
-                  <span>{label}</span>
+                  <span>{slot.slot}{slot.populated && <span className="snap-name">:{slot.name.slice(0, 8)}</span>}</span>
                   {isActive && state.sceneModified && <span className="snap-mod-dot" title="Modified" />}
                 </button>
               );
@@ -290,7 +297,7 @@ export function App() {
           <button
             className={`panic-btn ${state.panicMute ? 'engaged' : ''}`}
             aria-pressed={state.panicMute}
-            title="Instant Safe Mute for all Patch Ribbon outputs (Global: Ctrl+Alt+Shift+M, In-app: Alt+M)"
+            title={`Safe Mute all Patch Ribbon outputs (${bridge.isMac() ? 'Control+Option+Shift+M' : 'Ctrl+Alt+Shift+M'})`}
             onClick={() => bridge.setPanicMute(!state.panicMute)}
           >
             <ShieldAlert size={14} />
@@ -315,6 +322,7 @@ export function App() {
           inputs={state.inputs}
           routes={state.routes}
           targetOutput={targetOutput}
+          outputForApp={outputForApp}
           onQuickAddApp={handleQuickAddApp}
           onQuickAddInput={handleQuickAddInput}
           onQuickAddSystem={handleQuickAddSystem}
@@ -352,6 +360,7 @@ export function App() {
         route={selectedRoute}
         routeCount={state.routes.length}
         mmcssActive={state.mmcssActive}
+        sampleRate={state.engineSampleRate}
         anyClip={anyClip}
         saveError={state.saveError}
       />
@@ -475,7 +484,7 @@ export function App() {
               <div>
                 <div style={{ fontWeight: 600 }}>Global Safe Mute Hotkey</div>
                 <div className="mono" style={{ fontSize: 11, color: 'var(--text-secondary)' }}>
-                  Ctrl+Alt+Shift+M
+                  {bridge.isMac() ? 'Control+Option+Shift+M' : 'Ctrl+Alt+Shift+M'}
                 </div>
               </div>
               <span
@@ -490,8 +499,7 @@ export function App() {
             </div>
 
             <div style={{ fontSize: 11.5, color: 'var(--text-secondary)' }}>
-              Closing the window hides Patch Ribbon to the Windows system tray while keeping live
-              audio routes running.
+              Closing the window keeps routes running. Reopen Patch Ribbon from the {bridge.isMac() ? 'menu bar' : 'Windows system tray'}.
             </div>
 
             <div style={{ display: 'flex', justifyContent: 'space-between', gap: 8 }}>

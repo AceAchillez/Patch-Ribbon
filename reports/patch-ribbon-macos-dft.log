@@ -1,0 +1,140 @@
+ProductName:		macOS
+ProductVersion:		27.2.1
+BuildVersion:		26B131
+arm64
+
+Measurement point — Patch Ribbon destination AUHAL render callback
+
+Donor Mac mini Speakers (BuiltInSpeakerDevice) 48000 Hz 512 frames; dest Omnibus A (Omnibus_A_UID) 48000 Hz 512 frames
+Source selector: distinct application bundle identities
+Route primary: {
+    bufferFrames = 512;
+    clipped = 0;
+    destChL = 0;
+    destChR = 1;
+    destState = running;
+    driftPpm = "163.9595";
+    hardResets = 0;
+    latencyMs = "10.1875";
+    measuredFillFrames = 489;
+    overruns = 0;
+    sampleRate = 48000;
+    soloSuppressed = 0;
+    sourceState = running;
+    srcChL = 0;
+    srcChR = 1;
+    state = running;
+    underruns = 0;
+}
+isolation L DFT: 0.059744 0.000000 0.000000 0.000000
+isolation R DFT: 0.000000 0.059319 0.000000 0.000000
+Route primary: {
+    bufferFrames = 512;
+    clipped = 0;
+    destChL = 0;
+    destChR = 1;
+    destState = running;
+    driftPpm = "265.559";
+    hardResets = 0;
+    latencyMs = "9.520833333333334";
+    measuredFillFrames = 457;
+    overruns = 0;
+    sampleRate = 48000;
+    soloSuppressed = 0;
+    sourceState = running;
+    srcChL = 0;
+    srcChR = 1;
+    state = running;
+    underruns = 0;
+}
+Route decoy: {
+    bufferFrames = 512;
+    clipped = 0;
+    destChL = 0;
+    destChR = 1;
+    destState = running;
+    driftPpm = "163.1237";
+    hardResets = 0;
+    latencyMs = "10.1875";
+    measuredFillFrames = 489;
+    overruns = 0;
+    sampleRate = 48000;
+    soloSuppressed = 0;
+    sourceState = running;
+    srcChL = 0;
+    srcChR = 1;
+    state = running;
+    underruns = 0;
+}
+sum L DFT: 0.059233 0.000000 0.058360 0.000000
+sum R DFT: 0.000000 0.057969 0.000000 0.057152
+Continuous edit check: 24064 frames, longest near-zero run 0 frames, probe drops and clock gaps unchanged
+Safe Mute: 13824 frames captured, silent after a 1744-frame budget
+PASS: live Core Audio process-tap isolation and output bus summing
+
+Donor Mac mini Speakers (BuiltInSpeakerDevice) 48000 Hz 512 frames; dest Omnibus A (Omnibus_A_UID) 48000 Hz 512 frames
+Source selector: process ID control
+Route primary: {
+    bufferFrames = 512;
+    clipped = 0;
+    destChL = 0;
+    destChR = 1;
+    destState = running;
+    driftPpm = "163.9595";
+    hardResets = 0;
+    latencyMs = "10.1875";
+    measuredFillFrames = 489;
+    overruns = 0;
+    sampleRate = 48000;
+    soloSuppressed = 0;
+    sourceState = running;
+    srcChL = 0;
+    srcChR = 1;
+    state = running;
+    underruns = 0;
+}
+isolation L DFT: 0.059744 0.000000 0.000000 0.000000
+isolation R DFT: 0.000000 0.059319 0.000000 0.000000
+Route primary: {
+    bufferFrames = 512;
+    clipped = 0;
+    destChL = 0;
+    destChR = 1;
+    destState = running;
+    driftPpm = "265.559";
+    hardResets = 0;
+    latencyMs = "9.520833333333334";
+    measuredFillFrames = 457;
+    overruns = 0;
+    sampleRate = 48000;
+    soloSuppressed = 0;
+    sourceState = running;
+    srcChL = 0;
+    srcChR = 1;
+    state = running;
+    underruns = 0;
+}
+Route decoy: {
+    bufferFrames = 512;
+    clipped = 0;
+    destChL = 0;
+    destChR = 1;
+    destState = running;
+    driftPpm = "163.5415";
+    hardResets = 0;
+    latencyMs = "10.1875";
+    measuredFillFrames = 489;
+    overruns = 0;
+    sampleRate = 48000;
+    soloSuppressed = 0;
+    sourceState = running;
+    srcChL = 0;
+    srcChR = 1;
+    state = running;
+    underruns = 0;
+}
+sum L DFT: 0.059233 0.000000 0.058350 0.000000
+sum R DFT: 0.000000 0.057968 0.000000 0.057134
+Continuous edit check: 24064 frames, longest near-zero run 0 frames, probe drops and clock gaps unchanged
+Safe Mute: 13824 frames captured, silent after a 1744-frame budget
+PASS: live Core Audio process-tap isolation and output bus summing

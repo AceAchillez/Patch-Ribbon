@@ -16,6 +16,7 @@ import {
   VolumeX,
 } from 'lucide-react';
 import { bridge } from '../bridge';
+import { inputPairs, macDestination } from '../macRouting';
 import type { AudioApp, AudioEndpoint, InputChannelMode, RouteItem } from '../types';
 import { VfdMeter } from './VfdMeter';
 import recipeSpotUrl from '../assets/patch-ribbon-recipe-spot.svg';
@@ -166,7 +167,9 @@ function SignalRibbon({ route }: { route: RouteItem }) {
       : route.state === 'no_signal'
         ? 'LIVE · NO SIGNAL'
         : route.state === 'muted'
-          ? route.autoMutedForSafety
+          ? route.feedbackBlocked
+            ? 'FEEDBACK BLOCKED'
+            : route.autoMutedForSafety
             ? 'SAFE MUTED'
             : 'MUTED'
           : route.state === 'solo_suppressed'
@@ -224,14 +227,17 @@ export function SimpleView({
     }
   }, [apps, inputs, sourceChoice]);
 
-  const effectiveDest = useMemo(() => {
-    if (lastDestId && outputs.some((o) => o.id === lastDestId)) return lastDestId;
-    return outputs.find((o) => o.isDefault)?.id ?? outputs[0]?.id ?? '';
-  }, [lastDestId, outputs]);
-
   const selectedAppForPicker = sourceChoice.startsWith('app:')
     ? apps.find((a) => `app:${a.pid}` === sourceChoice)
     : undefined;
+  const effectiveDest = useMemo(() => {
+    if (bridge.isMac()) {
+      return macDestination(outputs, lastDestId, selectedAppForPicker?.endpointId)?.id ?? '';
+    }
+    if (lastDestId && outputs.some((o) => o.id === lastDestId)) return lastDestId;
+    return outputs.find((o) => o.isDefault)?.id ?? outputs[0]?.id ?? '';
+  }, [lastDestId, outputs, selectedAppForPicker?.endpointId]);
+  const missingDest = bridge.isMac() && !!lastDestId && !effectiveDest;
 
   const handleQuickPatch = () => {
     if (!sourceChoice || !effectiveDest) return;
@@ -276,13 +282,20 @@ export function SimpleView({
     const raw = e.dataTransfer.getData('application/x-patchribbon-source');
     if (!raw || !effectiveDest) return;
     try {
-      const src = JSON.parse(raw);
+      const src = JSON.parse(raw) as Partial<{ sourceKind: string; sourcePid: number; sourceEndpointId: string }>;
       const destEp = outputs.find((o) => o.id === effectiveDest);
-      bridge.addRoute({
-        ...src,
-        destEndpointId: effectiveDest,
-        destName: destEp?.name,
-      });
+      if (!destEp) return;
+      const app = apps.find((entry) => entry.pid === src.sourcePid);
+      const input = inputs.find((entry) => entry.id === src.sourceEndpointId);
+      const destination = { destEndpointId: destEp.id, destName: destEp.name };
+      if (src.sourceKind === 'app' && app) {
+        bridge.addRoute({ ...destination, sourceKind: 'app', sourcePid: app.pid,
+          sourceName: app.name, sourceExe: app.exe, sourceIdentityKey: app.identityKey });
+      } else if (src.sourceKind === 'capture' && input) {
+        bridge.addRoute({ ...destination, sourceKind: 'capture', sourceName: input.name, sourceEndpointId: input.id });
+      } else if (src.sourceKind === 'system') {
+        bridge.addRoute({ ...destination, sourceKind: 'system', sourceName: 'System Audio (All Apps)' });
+      }
     } catch {
       // ignore invalid drag payload
     }
@@ -295,9 +308,11 @@ export function SimpleView({
   }, [routes, outputs]);
 
   const firstPlayingApp = apps.find((a) => a.active);
-  const altOutputForPlaying = firstPlayingApp
-    ? outputs.find((o) => o.id !== firstPlayingApp.endpointId) ?? outputs[0]
-    : outputs[0];
+  const altOutputForPlaying = bridge.isMac()
+    ? macDestination(outputs, lastDestId, firstPlayingApp?.endpointId)
+    : firstPlayingApp
+      ? outputs.find((o) => o.id !== firstPlayingApp.endpointId) ?? outputs[0]
+      : outputs[0];
   const defaultMic = inputs.find((i) => i.isDefault) ?? inputs[0];
 
   const appIconFor = (route: RouteItem) => {
@@ -375,7 +390,8 @@ export function SimpleView({
           value={effectiveDest}
           onChange={(e) => onSelectDest(e.target.value)}
         >
-          {outputs.length === 0 && <option value="">No playback outputs detected</option>}
+          {missingDest && <option value="">Selected output offline · Choose an output</option>}
+          {outputs.length === 0 && !missingDest && <option value="">No playback outputs detected</option>}
           {outputs.map((o) => {
             const isSameAsApp = selectedAppForPicker && selectedAppForPicker.endpointId === o.id;
             return (
@@ -427,7 +443,7 @@ export function SimpleView({
               <VfdMeter
                 destId={bus.id}
                 stage="master"
-                label="SUM / PRE-LIMITER"
+                label={bridge.isMac() ? 'POST-LIMITER' : 'SUM / PRE-LIMITER'}
                 clipped={bus.busClipped}
                 onClearClip={() => bridge.clearClips()}
                 compact
@@ -480,7 +496,7 @@ export function SimpleView({
               </span>
               <span className="recipe-desc">
                 {firstPlayingApp && altOutputForPlaying
-                  ? `Patch ${firstPlayingApp.name} → ${altOutputForPlaying.name} with isolated process loopback.`
+                  ? `Patch ${firstPlayingApp.name} → ${altOutputForPlaying.name} with ${bridge.isMac() ? 'a Core Audio process tap' : 'isolated process loopback'}.`
                   : 'Play audio in Chrome, Spotify, or Discord to enable instant one-click routing.'}
               </span>
             </button>
@@ -528,7 +544,7 @@ export function SimpleView({
                 <Globe size={15} /> Capture System Audio
               </span>
               <span className="recipe-desc">
-                Route all Windows desktop audio (excluding Patch Ribbon) into a secondary monitor or
+                Route all {bridge.isMac() ? 'macOS' : 'Windows'} desktop audio (excluding Patch Ribbon) into a secondary monitor or
                 virtual cable. Starts muted for loop safety.
               </span>
             </button>
@@ -657,6 +673,20 @@ export function SimpleView({
                   <AudioFader routeId={route.id} gainDb={route.gainDb} />
 
                   <div className="tactile-group">
+                    {bridge.isMac() && route.sourceKind === 'capture' && (
+                      <select className="select-compact" aria-label="Source channel pair"
+                        value={`${route.srcChL}-${route.srcChR}`} onClick={(e) => e.stopPropagation()}
+                        onChange={(e) => {
+                          const [srcChL, srcChR] = e.target.value.split('-').map(Number);
+                          bridge.updateRoute(route.id, { srcChL, srcChR });
+                        }}>
+                        {inputPairs(inputs.find((i) => i.id === route.sourceEndpointId), route).map(({ left, right }) => (
+                          <option key={`${left}-${right}`} value={`${left}-${right}`}>
+                            {left === right ? `Input ${left + 1}` : `Input ${left + 1}–${right + 1}`}
+                          </option>
+                        ))}
+                      </select>
+                    )}
                     {/* Input channel mode selector for hardware mics/interfaces */}
                     {route.sourceKind === 'capture' && (
                       <select
@@ -670,9 +700,9 @@ export function SimpleView({
                           })
                         }
                       >
-                        <option value="stereo">In 1–2 Stereo</option>
-                        <option value="mono_l">In Ch 1 Mono</option>
-                        <option value="mono_r">In Ch 2 Mono</option>
+                        <option value="stereo">Stereo pair</option>
+                        <option value="mono_l">Left channel mono</option>
+                        <option value="mono_r">Right channel mono</option>
                       </select>
                     )}
 
@@ -767,7 +797,7 @@ export function SimpleView({
                 )}
 
                 {/* Honest Windows Mixer Mute Rescue (verified: Windows mutes Process Loopback when app is muted!) */}
-                {route.sourceKind === 'app' && route.originalMuted && (
+                {!bridge.isMac() && route.sourceKind === 'app' && route.originalMuted && (
                   <div className="route-alert" onClick={(e) => e.stopPropagation()}>
                     <div className="route-alert-left">
                       <AlertTriangle size={14} style={{ color: 'var(--warn)', flexShrink: 0 }} />
@@ -792,20 +822,20 @@ export function SimpleView({
                       <AlertTriangle size={14} style={{ color: 'var(--warn)', flexShrink: 0 }} />
                       <span>
                         <strong>Double monitoring:</strong> {route.sourceName} is already playing on{' '}
-                        <strong>{route.originalEndpointName}</strong>. Choose another output here or
-                        move the app's original playback to a virtual cable in Windows Sound.
+                        <strong>{route.originalEndpointName}</strong>. {bridge.isMac()
+                          ? 'Choose a different Patch Ribbon output to avoid hearing the app twice.'
+                          : "Choose another output here or move the app's original playback to a virtual cable in Windows Sound."}
                       </span>
                     </div>
-                    <button
-                      className="btn-ghost"
-                      onClick={() => bridge.openAppVolumeSettings()}
-                    >
-                      <ExternalLink size={12} /> Windows App Volume
-                    </button>
+                    {!bridge.isMac() && (
+                      <button className="btn-ghost" onClick={() => bridge.openAppVolumeSettings()}>
+                        <ExternalLink size={12} /> Windows App Volume
+                      </button>
+                    )}
                   </div>
                 )}
 
-                {(isWarn || isErr) && (
+                {(isWarn || isErr || route.feedbackBlocked || (route.state === 'no_signal' && route.reason)) && (
                   <div
                     className={`route-alert ${isErr ? 'error' : ''}`}
                     onClick={(e) => e.stopPropagation()}
@@ -817,9 +847,9 @@ export function SimpleView({
                     {route.state === 'channel_unavailable' && (
                       <button
                         className="btn-alert-action"
-                        onClick={() => bridge.updateRoute(route.id, { destChL: 0, destChR: 1 })}
+                        onClick={() => bridge.updateRoute(route.id, { destChL: 0, destChR: destChCount === 1 ? 0 : 1 })}
                       >
-                        Remap to Ch 1–2
+                        {destChCount === 1 ? 'Remap to Ch 1' : 'Remap to Ch 1–2'}
                       </button>
                     )}
                   </div>

@@ -2,6 +2,8 @@ import type { DestMeterReading, EngineState, MeterFrame, RouteMeterReading } fro
 
 declare global {
   interface Window {
+    webkit?: { messageHandlers?: { patchRibbon?: { postMessage(message: unknown): void } } };
+    patchRibbonReceive?: (message: unknown) => void;
     chrome?: {
       webview?: {
         postMessage(message: unknown): void;
@@ -43,10 +45,15 @@ class NativeBridge {
     });
 
     const wv = window.chrome?.webview;
-    if (wv) {
+    if (wv || this.isMac()) {
       this.connected = true;
-      wv.addEventListener('message', (event) => {
-        const msg = typeof event.data === 'string' ? JSON.parse(event.data) : event.data;
+      const receive = (message: unknown) => {
+        let msg: unknown;
+        try {
+          msg = typeof message === 'string' ? JSON.parse(message) : message;
+        } catch {
+          return;
+        }
         if (!msg || typeof msg !== 'object') return;
         const payload = msg as { type?: string; data?: unknown };
         if (payload.type === 'state' && payload.data) {
@@ -65,9 +72,18 @@ class NativeBridge {
           }
           if (changed) this.iconListeners.forEach((fn) => fn());
         }
-      });
+      };
+      if (wv) {
+        wv.addEventListener('message', (event) => receive(event.data));
+      } else {
+        window.patchRibbonReceive = receive;
+      }
       this.send('ready', {});
     }
+  }
+
+  isMac(): boolean {
+    return Boolean(window.webkit?.messageHandlers?.patchRibbon);
   }
 
   isNative(): boolean {
@@ -194,6 +210,8 @@ class NativeBridge {
     const wv = window.chrome?.webview;
     if (wv) {
       wv.postMessage(JSON.stringify({ cmd, ...payload }));
+    } else {
+      window.webkit?.messageHandlers?.patchRibbon?.postMessage({ cmd, ...payload });
     }
   }
 

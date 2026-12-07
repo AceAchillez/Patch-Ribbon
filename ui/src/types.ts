@@ -59,6 +59,7 @@ export interface RouteItem {
   destChL: number;
   destChR: number;
   autoMutedForSafety: boolean;
+  feedbackBlocked?: boolean;
   state: RouteState;
   sourceState: RouteState;
   destState: RouteState;
