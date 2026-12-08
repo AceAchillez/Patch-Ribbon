@@ -1,0 +1,52 @@
+; Patch Ribbon Windows 11 x64 Installer (Inno Setup 6)
+#define MyAppName "Patch Ribbon"
+#define MyAppVersion "0.3.0"
+#define MyAppPublisher "Patch Ribbon"
+#define MyAppURL "https://github.com/AceAchillez/Patch-Ribbon"
+#define MyAppExeName "PatchRibbon.exe"
+
+[Setup]
+AppId={{8F6C3D52-64A2-48C0-9E2E-8A5432F23DB1}
+AppName={#MyAppName}
+AppVersion={#MyAppVersion}
+AppVerName={#MyAppName} {#MyAppVersion}
+AppPublisher={#MyAppPublisher}
+AppPublisherURL={#MyAppURL}
+AppSupportURL={#MyAppURL}/issues
+AppUpdatesURL={#MyAppURL}/releases
+DefaultDirName={autopf}\{#MyAppName}
+DefaultGroupName={#MyAppName}
+PrivilegesRequired=lowest
+PrivilegesRequiredOverridesAllowed=dialog
+ArchitecturesAllowed=x64compatible
+ArchitecturesInstallIn64BitMode=x64compatible
+MinVersion=10.0.22000
+DisableProgramGroupPage=yes
+OutputDir=..\build\release-pkg
+OutputBaseFilename=PatchRibbon-{#MyAppVersion}-win64-setup
+SetupIconFile=..\assets\patch-ribbon.ico
+UninstallDisplayIcon={app}\{#MyAppExeName}
+Compression=lzma2/ultra64
+SolidCompression=yes
+WizardStyle=modern
+CloseApplications=yes
+RestartApplications=no
+
+[Languages]
+Name: "english"; MessagesFile: "compiler:Default.isl"
+
+[Tasks]
+Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked
+
+[Files]
+Source: "..\build\Release\PatchRibbon.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\build\Release\patch-ribbon.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\build\Release\ui\*"; DestDir: "{app}\ui"; Flags: ignoreversion recursesubdirs createallsubdirs
+Source: "..\README.md"; DestDir: "{app}"; Flags: ignoreversion
+
+[Icons]
+Name: "{autoprograms}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"
+Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; Tasks: desktopicon
+
+[Run]
+Filename: "{app}\{#MyAppExeName}"; Description: "{cm:LaunchProgram,{#StringChange(MyAppName, '&', '&&')}}"; Flags: nowait postinstall skipifsilent

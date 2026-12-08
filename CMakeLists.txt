@@ -1,9 +1,13 @@
 cmake_minimum_required(VERSION 3.24)
-project(PatchRibbon VERSION 0.2.0 LANGUAGES CXX)
+cmake_policy(SET CMP0091 NEW)
+project(PatchRibbon VERSION 0.3.0 LANGUAGES CXX)
 
 if(NOT WIN32)
   message(FATAL_ERROR "This milestone builds the Windows WASAPI adapter.")
 endif()
+
+# Statically link the MSVC C/C++ runtime so release executables run on any Windows 11 PC without VC++ redistributables
+set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
 
 # Locate Microsoft Edge WebView2 SDK (NuGet cache or custom WEBVIEW2_SDK_DIR)
 set(WEBVIEW2_SDK_DIR "" CACHE PATH "Path to Microsoft.Web.WebView2 build/native directory")
@@ -33,7 +37,7 @@ target_link_libraries(patch-ribbon-wasapi PUBLIC ole32 mmdevapi uuid avrt versio
 add_executable(patch-ribbon src/main.cpp)
 target_link_libraries(patch-ribbon PRIVATE patch-ribbon-wasapi)
 
-add_executable(patch-ribbon-desktop WIN32 src/window.cpp)
+add_executable(patch-ribbon-desktop WIN32 src/window.cpp src/patch-ribbon.rc)
 set_target_properties(patch-ribbon-desktop PROPERTIES OUTPUT_NAME PatchRibbon)
 target_include_directories(patch-ribbon-desktop PRIVATE "${WEBVIEW2_SDK_DIR}/include")
 target_link_libraries(patch-ribbon-desktop PRIVATE
@@ -46,11 +50,12 @@ target_link_libraries(patch-ribbon-desktop PRIVATE
   advapi32
 )
 
-# Copy built UI assets next to PatchRibbon.exe after building
+# Copy built UI assets next to PatchRibbon.exe after building (clean first so stale Vite hashes never accumulate)
 add_custom_command(TARGET patch-ribbon-desktop POST_BUILD
+  COMMAND ${CMAKE_COMMAND} -E remove_directory "$<TARGET_FILE_DIR:patch-ribbon-desktop>/ui"
   COMMAND ${CMAKE_COMMAND} -E make_directory "$<TARGET_FILE_DIR:patch-ribbon-desktop>/ui"
   COMMAND ${CMAKE_COMMAND} -E copy_directory "${CMAKE_CURRENT_SOURCE_DIR}/ui/dist" "$<TARGET_FILE_DIR:patch-ribbon-desktop>/ui"
-  COMMENT "Copying built Patch Ribbon UI assets alongside PatchRibbon.exe"
+  COMMENT "Copying clean Patch Ribbon UI assets alongside PatchRibbon.exe"
 )
 
 add_executable(patch-ribbon-signal tests/signal.cpp)
