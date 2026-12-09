@@ -23,7 +23,7 @@ ArchitecturesInstallIn64BitMode=x64compatible
 MinVersion=10.0.22000
 DisableProgramGroupPage=yes
 OutputDir=..\build\release-pkg
-OutputBaseFilename=PatchRibbon-{#MyAppVersion}-win64-setup
+OutputBaseFilename=PatchRibbon-{#MyAppVersion}-Windows-11-Installer
 SetupIconFile=..\assets\patch-ribbon.ico
 UninstallDisplayIcon={app}\{#MyAppExeName}
 Compression=lzma2/ultra64
@@ -36,16 +36,17 @@ RestartApplications=no
 Name: "english"; MessagesFile: "compiler:Default.isl"
 
 [Tasks]
-Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked
+Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"
 
 [Files]
 Source: "..\build\Release\PatchRibbon.exe"; DestDir: "{app}"; Flags: ignoreversion
-Source: "..\build\Release\patch-ribbon.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\build\Release\ui\*"; DestDir: "{app}\ui"; Flags: ignoreversion recursesubdirs createallsubdirs
-Source: "..\README.md"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\Patch-Ribbon-User-Manual.pdf"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\build\Release\patch-ribbon.exe"; DestDir: "{app}\cli"; Flags: ignoreversion
 
 [Icons]
 Name: "{autoprograms}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"
+Name: "{autoprograms}\{#MyAppName} User Manual"; Filename: "{app}\Patch-Ribbon-User-Manual.pdf"
 Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; Tasks: desktopicon
 
 [Run]

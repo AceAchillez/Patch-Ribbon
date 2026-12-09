@@ -1,0 +1,103 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1120 390" font-family="Segoe UI, -apple-system, BlinkMacSystemFont, Inter, sans-serif">
+  <defs>
+    <linearGradient id="chassis" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#1E1D1B"/>
+      <stop offset="100%" stop-color="#141312"/>
+    </linearGradient>
+    <linearGradient id="engineCore" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#25292A"/>
+      <stop offset="100%" stop-color="#181B1C"/>
+    </linearGradient>
+  </defs>
+
+  <rect x="2" y="2" width="1116" height="386" rx="16" fill="url(#chassis)" stroke="#35322E" stroke-width="1.5"/>
+
+  <!-- Column Headers -->
+  <text x="175" y="34" fill="#85CED1" font-size="11.5" font-weight="800" text-anchor="middle" letter-spacing="1.2">1 · AUDIO SOURCES (INPUTS)</text>
+  <text x="560" y="34" fill="#85CED1" font-size="11.5" font-weight="800" text-anchor="middle" letter-spacing="1.2">2 · PATCH RIBBON REAL-TIME C++20 CORE</text>
+  <text x="945" y="34" fill="#85CED1" font-size="11.5" font-weight="800" text-anchor="middle" letter-spacing="1.2">3 · DESTINATIONS (OUTPUTS)</text>
+
+  <!-- LEFT: 3 Source Cards -->
+  <!-- Source 1: Individual Apps -->
+  <rect x="26" y="54" width="298" height="92" rx="10" fill="#242320" stroke="#3D3A34" stroke-width="1.2"/>
+  <rect x="40" y="68" width="32" height="32" rx="8" fill="#85CED1" fill-opacity="0.16" stroke="#85CED1"/>
+  <text x="56" y="89" fill="#85CED1" font-size="15" font-weight="800" text-anchor="middle">♫</text>
+  <text x="84" y="81" fill="#F4F2ED" font-size="13.5" font-weight="700">Individual Apps</text>
+  <text x="84" y="98" fill="#9E998F" font-size="10.5">Spotify · Chrome · Games · Discord</text>
+  <text x="40" y="122" fill="#CFCBC2" font-size="10.5">Isolated per-app capture (WASAPI Process Loopback</text>
+  <text x="40" y="136" fill="#CFCBC2" font-size="10.5">&amp; Core Audio Taps). Original playback keeps working.</text>
+
+  <!-- Source 2: System Audio -->
+  <rect x="26" y="160" width="298" height="92" rx="10" fill="#242320" stroke="#3D3A34" stroke-width="1.2"/>
+  <rect x="40" y="174" width="32" height="32" rx="8" fill="#85CED1" fill-opacity="0.16" stroke="#85CED1"/>
+  <text x="56" y="195" fill="#85CED1" font-size="15" font-weight="800" text-anchor="middle">◎</text>
+  <text x="84" y="187" fill="#F4F2ED" font-size="13.5" font-weight="700">System Audio (All Apps)</text>
+  <text x="84" y="204" fill="#9E998F" font-size="10.5">Full Desktop Mix · Self-Excluded</text>
+  <text x="40" y="228" fill="#CFCBC2" font-size="10.5">Captures the entire OS mix while excluding Patch</text>
+  <text x="40" y="242" fill="#CFCBC2" font-size="10.5">Ribbon's own renders. Starts muted for loop safety.</text>
+
+  <!-- Source 3: Hardware Mics & Interfaces -->
+  <rect x="26" y="266" width="298" height="96" rx="10" fill="#242320" stroke="#3D3A34" stroke-width="1.2"/>
+  <rect x="40" y="280" width="32" height="32" rx="8" fill="#F0B44C" fill-opacity="0.16" stroke="#F0B44C"/>
+  <rect x="52" y="287" width="8" height="13" rx="4" fill="none" stroke="#F0B44C" stroke-width="2"/>
+  <path d="M49 296 A7 7 0 0 0 63 296 M56 303 V307 M52 307 H60" fill="none" stroke="#F0B44C" stroke-width="1.8" stroke-linecap="round"/>
+  <text x="84" y="293" fill="#F4F2ED" font-size="13.5" font-weight="700">Mics &amp; Audio Interfaces</text>
+  <text x="84" y="310" fill="#9E998F" font-size="10.5">Stereo Pair · Left Mono · Right Mono</text>
+  <text x="40" y="334" fill="#CFCBC2" font-size="10.5">Turns single-channel XLR mics (Ch 1 or Ch 2) into</text>
+  <text x="40" y="348" fill="#CFCBC2" font-size="10.5">centered dual-mono stereo automatically.</text>
+
+  <!-- Ribbon Cables Left -> Center -->
+  <path d="M324 100 C356 100, 356 135, 388 135" fill="none" stroke="#85CED1" stroke-width="3"/>
+  <path d="M324 206 L388 206" fill="none" stroke="#85CED1" stroke-width="3"/>
+  <path d="M324 314 C356 314, 356 276, 388 276" fill="none" stroke="#F0B44C" stroke-width="3"/>
+
+  <!-- CENTER: Engine Box -->
+  <rect x="388" y="54" width="344" height="308" rx="13" fill="url(#engineCore)" stroke="#85CED1" stroke-opacity="0.65" stroke-width="1.6"/>
+  <text x="560" y="82" fill="#FFFFFF" font-size="14.5" font-weight="800" text-anchor="middle">Lock-Free Multi-Route Patch Matrix</text>
+  <text x="560" y="99" fill="#85CED1" font-size="10.5" font-weight="600" text-anchor="middle">Zero Audio-Callback Allocations · 32-bit Float DSP</text>
+
+  <!-- 4 Internal DSP Modules -->
+  <rect x="404" y="114" width="312" height="48" rx="8" fill="#141617" stroke="#334446"/>
+  <text x="418" y="134" fill="#85CED1" font-size="11.3" font-weight="700">Adaptive Cross-Clock Drift Resampler</text>
+  <text x="418" y="150" fill="#C4C9CA" font-size="9.6">16-tap polyphase sinc bridges 44.1 &amp; 48 kHz clocks cleanly</text>
+
+  <rect x="404" y="172" width="312" height="48" rx="8" fill="#141617" stroke="#334446"/>
+  <text x="418" y="192" fill="#85CED1" font-size="11.3" font-weight="700">Per-Route Fader, Swap L↔R, Mono &amp; Solo</text>
+  <text x="418" y="208" fill="#C4C9CA" font-size="9.6">−60 to +12 dB audio taper · 15 ms click-free gain ramps</text>
+
+  <rect x="404" y="230" width="312" height="48" rx="8" fill="#141617" stroke="#334446"/>
+  <text x="418" y="250" fill="#85CED1" font-size="11.3" font-weight="700">1-to-Many Splits &amp; Soft-Limited Bus Summing</text>
+  <text x="418" y="266" fill="#C4C9CA" font-size="9.6">Sum multiple apps + mics into one bus without digital clip</text>
+
+  <rect x="404" y="288" width="312" height="54" rx="8" fill="#231E15" stroke="#6E5326"/>
+  <text x="418" y="308" fill="#F0B44C" font-size="11.3" font-weight="700">Feedback Guard · Hot-Plug Recovery · Safe Mute</text>
+  <text x="418" y="325" fill="#DFD5C5" font-size="9.6">Blocks loops &amp; auto-reconnects relaunched apps or DACs</text>
+
+  <!-- Ribbon Cables Center -> Right -->
+  <path d="M732 135 C764 135, 764 104, 796 104" fill="none" stroke="#85CED1" stroke-width="3"/>
+  <path d="M732 206 L796 206" fill="none" stroke="#85CED1" stroke-width="3"/>
+  <path d="M732 276 C764 276, 764 312, 796 312" fill="none" stroke="#85CED1" stroke-width="3"/>
+
+  <!-- RIGHT: 3 Destination Cards -->
+  <!-- Dest 1: Headphones / Speakers -->
+  <rect x="796" y="54" width="298" height="96" rx="10" fill="#242320" stroke="#3D3A34" stroke-width="1.2"/>
+  <text x="814" y="79" fill="#F4F2ED" font-size="13.5" font-weight="700">Speakers, DACs &amp; Headphones</text>
+  <text x="814" y="97" fill="#85CED1" font-size="10.5" font-weight="600">Direct Hardware Playback — Zero Extra Drivers</text>
+  <text x="814" y="118" fill="#CFCBC2" font-size="10.5">Send selected apps or mics straight to USB DACs,</text>
+  <text x="814" y="133" fill="#CFCBC2" font-size="10.5">HDMI monitors, Bluetooth, or studio speakers.</text>
+
+  <!-- Dest 2: Multichannel Interfaces -->
+  <rect x="796" y="162" width="298" height="88" rx="10" fill="#242320" stroke="#3D3A34" stroke-width="1.2"/>
+  <text x="814" y="187" fill="#F4F2ED" font-size="13.5" font-weight="700">Multichannel Studio Pairs</text>
+  <text x="814" y="204" fill="#85CED1" font-size="10.5" font-weight="600">Out Ch 1–2 · Out Ch 3–4 · Out Ch 5–6 …</text>
+  <text x="814" y="224" fill="#CFCBC2" font-size="10.5">Target specific stereo pairs or mono hardware</text>
+  <text x="814" y="238" fill="#CFCBC2" font-size="10.5">outputs on multi-bus interfaces in Simple or Matrix.</text>
+
+  <!-- Dest 3: App-to-App via Virtual Cable -->
+  <rect x="796" y="262" width="298" height="100" rx="10" fill="#1D2627" stroke="#85CED1" stroke-opacity="0.6" stroke-width="1.3"/>
+  <text x="814" y="286" fill="#FFFFFF" font-size="13.5" font-weight="700">OBS, Discord, Zoom &amp; DAWs</text>
+  <text x="814" y="303" fill="#85CED1" font-size="10.5" font-weight="700">Via Virtual Cable (VB-CABLE / BlackHole)</text>
+  <text x="814" y="323" fill="#D7E4E5" font-size="10.4">Patch into CABLE Input (Win) or BlackHole (Mac),</text>
+  <text x="814" y="338" fill="#D7E4E5" font-size="10.4">then pick CABLE Output / BlackHole as the Mic</text>
+  <text x="814" y="352" fill="#D7E4E5" font-size="10.4">inside OBS, Discord, Zoom, or your DAW.</text>
+</svg>

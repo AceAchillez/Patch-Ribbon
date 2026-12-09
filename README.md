@@ -4,21 +4,89 @@
   <img src="assets/patch-ribbon-hero.jpg" alt="Patch Ribbon brushed basalt audio patchbay faceplate with Aqua Splash VFD meter and patch ribbon" width="100%" />
 </p>
 
-Patch Ribbon is a native desktop audio router for Windows 11 and macOS. Its hardware-inspired VFD interface uses WebView2 on Windows and WKWebView on macOS. The two hosts share the React interface, routing protocol, brand assets, and C++20 stereo DSP.
-
 <p align="center">
-  <img src="reports/patch-ribbon-v03-live.png" alt="Patch Ribbon v0.3 live desktop workspace" width="100%" />
+  <strong>Free, native desktop audio patchbay for Windows 11 and macOS.</strong><br />
+  Route individual apps, microphones, and system audio to any headphones, speakers, studio interface, or virtual audio cable — with 60 FPS hardware-style VFD metering, 6 scene snapshots, and automatic hot-plug recovery.
 </p>
 
-## What the current Windows build does
+<p align="center">
+  <a href="https://github.com/AceAchillez/Patch-Ribbon/releases/latest/download/PatchRibbon-0.3.0-Windows-11-Installer.exe"><strong>⬇ Download for Windows 11 (.exe)</strong></a>
+  &nbsp;·&nbsp;
+  <a href="https://github.com/AceAchillez/Patch-Ribbon/releases/latest/download/PatchRibbon-0.3.0-macOS-Apple-Silicon.dmg"><strong>⬇ Download for macOS (.dmg)</strong></a>
+  &nbsp;·&nbsp;
+  <a href="https://github.com/AceAchillez/Patch-Ribbon/releases/latest/download/Patch-Ribbon-User-Manual.pdf"><strong>📖 5-Page User Manual (PDF)</strong></a>
+  &nbsp;·&nbsp;
+  <a href="docs/USER-MANUAL.md"><strong>Read Manual Online</strong></a>
+</p>
 
-- **Multi-route lock-free audio graph:** Route multiple applications (`VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK`), **System Audio** (`EXCLUDE_TARGET_PROCESS_TREE`), and hardware inputs/microphones (`eCapture`, with `Stereo / Mono L / Mono R` input modes) simultaneously — including 1-to-many splits, many-to-1 summing with soft limiting, epoch-reclaimed lock-free fan-out, 16-tap Blackman-windowed polyphase sinc resampling for cross-clock drift, and multichannel destination pairs.
-- **Simple View + Channel Matrix:** Switch live between horizontal route strips (with 60 FPS `<canvas>` VFD RMS+peak meters, audio-taper gain faders, smooth 15 ms Mute/Solo/Safe-Mute ramping, per-destination Solo, L↔R swap, Mono sum, and 1-click Empty Recipes) and an Omnibus-style crosspoint matrix with hover crosshairs, grouped multichannel headers, and a docked crosspoint inspector.
-- **Live discovery, identity grouping & recovery:** Groups multi-process apps (Chrome, Discord, Electron/Squirrel/MSIX) via creation-time-validated root-PID resolution, tracks icons and pre-route levels, handles device hot-plugs via lock-free `IMMNotificationClient`, auto-reattaches relaunched apps, and auto-recovers returning outputs.
-- **Honest Windows App Volume guidance & Feedback Guard:** Flags Windows-muted apps with a 1-click **Unmute in Windows** rescue (since muting an app in Windows Volume Mixer silences Process Loopback too), opens Windows **App volume and device preferences** (`ms-settings:apps-volume`) for true double-monitoring isolation, and auto-mutes feedback-loop routes on creation.
-- **6 Named Scene Snapshots, Undo & Global Safe Mute:** Atomic crash-safe persistence to `%LOCALAPPDATA%\PatchRibbon\state.json` (with `.bak` fallback), `Ctrl+Z` engine-authoritative undo, tray background operation with `Ctrl+Alt+Shift+M` global Safe Mute toggle, and hardened Microsoft Edge WebView2 hosting (strict CSP, navigation/drop/CORS lockdown, single-instance handoff).
+---
 
-## Build and run on Windows 11 x64
+## 1. Download & Install (Under 30 Seconds)
+
+Pick **one** download below for your computer:
+
+| Platform | Direct Download | Details |
+|---|---|---|
+| **Windows 11** *(Recommended)* | [**PatchRibbon-0.3.0-Windows-11-Installer.exe**](https://github.com/AceAchillez/Patch-Ribbon/releases/latest/download/PatchRibbon-0.3.0-Windows-11-Installer.exe) | One-click setup for 64-bit Windows 11. No admin password or VC++ Redistributable needed. Adds **Desktop** & **Start Menu** shortcuts, includes the PDF manual, and uninstalls cleanly. |
+| **macOS 14.2+** *(Apple Silicon)* | [**PatchRibbon-0.3.0-macOS-Apple-Silicon.dmg**](https://github.com/AceAchillez/Patch-Ribbon/releases/latest/download/PatchRibbon-0.3.0-macOS-Apple-Silicon.dmg) | For **M1 / M2 / M3 / M4** Macs on macOS 14.2 Sonoma or newer. **Apple Notarized** — open the `.dmg` and drag **Patch Ribbon** to **Applications**. |
+| **User Manual (PDF)** *(5 Pages)* | [**Patch-Ribbon-User-Manual.pdf**](https://github.com/AceAchillez/Patch-Ribbon/releases/latest/download/Patch-Ribbon-User-Manual.pdf) | Illustrated guide covering installation, how Patch Ribbon works, OBS/Discord virtual cables, XLR mic mono-channel fixing, and shortcuts. *(Also viewable inline at [`docs/USER-MANUAL.md`](docs/USER-MANUAL.md).)* |
+| **Windows 11 Portable** *(Optional)* | [**PatchRibbon-0.3.0-Windows-11-Portable.zip**](https://github.com/AceAchillez/Patch-Ribbon/releases/latest/download/PatchRibbon-0.3.0-Windows-11-Portable.zip) | No-install archive. Right-click → **Extract All…** and run **`PatchRibbon.exe`** (keep the `ui` folder next to it). |
+
+> [!IMPORTANT]
+> **New to GitHub?** Do **not** click the green **`<> Code → Download ZIP`** button at the top of this page — that only downloads uncompiled C++ source code for developers (there is no `.exe` or `.app` inside it). Always use the direct links in the table above!
+
+### First-Launch Setup Guide
+
+<p align="center">
+  <img src="docs/images/install-flow.svg" alt="Visual Installation Guide: Windows 11 SmartScreen and macOS Drag to Applications" width="100%" />
+</p>
+
+- **Windows 11 SmartScreen:** Because Patch Ribbon is 100% free software without a commercial corporate EV certificate, Windows Defender SmartScreen may show *"Windows protected your PC"* on first run. Click **`More info`** → **`Run anyway`** once; future launches open normally.
+- **macOS Audio Permission:** Drag **`Patch Ribbon.app`** into **`Applications`** before opening. When you create your first app route, click **`Allow`** on macOS's *System Audio Recording* prompt (uses Core Audio Process Taps; no screen video is captured).
+- **Safe Mute Protection:** Saved workspaces, microphones, and System Audio routes start with **`SAFE MUTED`** lit in amber so speakers never blast unexpectedly on startup. Check your input meters, then click **`SAFE MUTED`** in the top-right corner (or press `Ctrl+Alt+Shift+M` on Windows / `Control+Option+Shift+M` on macOS) to unmute.
+- **Sending Audio into Discord, OBS, or Zoom:** Routing directly to headphones, speakers, DACs, or audio interfaces works out of the box. To send routed audio *into another application* as a virtual mic, install free [**VB-CABLE**](https://vb-audio.com/Cable/) (Windows) or [**BlackHole 2ch**](https://existential.audio/blackhole/) (macOS).
+
+---
+
+## 2. Live Interface: Simple View & Channel Matrix
+
+Switch live at any time (`Ctrl+M`) between horizontal console strips (**Simple View**) and a high-density crosspoint grid (**Matrix View**) over the exact same routing engine.
+
+<p align="center">
+  <img src="docs/images/patch-ribbon-simple-active.png" alt="Patch Ribbon Simple View showing active routes, Output Bus Master VFD meters, and audio-taper faders" width="100%" />
+</p>
+
+<p align="center">
+  <img src="docs/images/patch-ribbon-matrix-active.png" alt="Patch Ribbon Channel Matrix View showing active crosspoints and the docked Crosspoint Inspector" width="100%" />
+</p>
+
+---
+
+## 3. How It Works & Key Capabilities
+
+<p align="center">
+  <img src="docs/images/how-it-works-flow.svg" alt="Patch Ribbon Lock-Free Audio Architecture and Signal Flow" width="100%" />
+</p>
+
+- **Multi-route lock-free audio graph:** Route multiple applications (`VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK` on Windows / Core Audio Process Taps on macOS), **System Audio** (automatically excluding Patch Ribbon itself to prevent self-loops), and hardware microphones/interfaces (`Stereo / Left Mono / Right Mono` input modes) simultaneously — including 1-to-many splits, many-to-1 summing with soft limiting, 16-tap polyphase sinc resampling for cross-clock drift, and multichannel output pairs.
+- **Simple View + Channel Matrix:** 60 FPS `<canvas>` VFD RMS+peak meters (Pre-Fader Input, Post-Fader Send, and Output Bus Master), audio-taper faders (`−60 dB` to `+12 dB`, double-click for `0.0 dB`), smooth 15 ms Mute/Solo/Safe-Mute ramping, per-destination Solo, L↔R swap, Mono sum, 1-click Patch Recipes, and a docked Crosspoint Inspector.
+- **Live discovery, identity grouping & auto-recovery:** Groups multi-process apps (Chrome, Discord, Electron) into single entries, handles USB DAC/headset hot-plugs, auto-reattaches relaunched apps, and flags Windows Volume Mixer mutes with a 1-click **Unmute in Windows** rescue.
+- **6 Named Scene Snapshots, Undo & Background Tray / Menu Bar:** Crash-safe persistence (`%LOCALAPPDATA%\PatchRibbon\state.json` on Windows, `~/Library/Application Support/PatchRibbon/state.json` on macOS), `Ctrl+Z` / `Cmd+Z` engine-authoritative undo, and background tray / menu-bar operation when the window is closed.
+
+<p align="center">
+  <img src="reports/patch-ribbon-macos-live.jpg" alt="Patch Ribbon running natively on macOS with Core Audio devices and 1-Click Patch Recipes" width="100%" />
+</p>
+
+📖 **Want step-by-step OBS/Discord recipes, mono XLR mic setup, and keyboard shortcuts?** Read the [**Illustrated User Manual (`docs/USER-MANUAL.md`)**](docs/USER-MANUAL.md) or download [**`Patch-Ribbon-User-Manual.pdf`**](https://github.com/AceAchillez/Patch-Ribbon/releases/latest/download/Patch-Ribbon-User-Manual.pdf).
+
+---
+
+<details>
+<summary><strong>🛠 For Developers: Build from Source & Automated Audio Verification (Windows 11 & macOS)</strong></summary>
+
+<br />
+
+### Build and run on Windows 11 x64
 
 Requires CMake 3.24+, Visual Studio 2022 Build Tools (C++ workload + Windows SDK with `audioclientactivationparams.h`), Node.js 20+, and the `Microsoft.Web.WebView2` NuGet native SDK.
 
@@ -37,11 +105,9 @@ cmake --build build --config Release
 .\build\Release\PatchRibbon.exe
 ```
 
-## Build and run on macOS
+On Windows, add `--resume-saved-routes` to a sign-in shortcut to resume saved routes immediately when Patch Ribbon starts. This releases global Safe Mute for that launch. Route-level mutes and the Restore Routes on Launch setting still apply.
 
-<p align="center">
-  <img src="reports/patch-ribbon-macos-live.jpg" alt="Patch Ribbon running on macOS with the Simple view and live Core Audio devices" width="100%" />
-</p>
+### Build and run on macOS
 
 The build targets macOS 14.2 or later and uses the host architecture. Live verification was on an Apple silicon Mac mini running macOS 27.2.1. Build with Xcode or Command Line Tools and Node.js 20 or later.
 
@@ -51,11 +117,7 @@ npm ci --prefix ui
 open "build/macos/Patch Ribbon.app"
 ```
 
-Route a running app or System Audio with Core Audio process taps, or select a hardware capture input. Process taps keep original playback active. Choose a separate destination to avoid double monitoring. macOS asks for audio recording or microphone access when you first use a source that needs it.
-
-The app restores saved routes in Safe Mute, with state saved under `~/Library/Application Support/PatchRibbon/state.json`. A disconnected output stays selected until you choose a replacement. Capture and System Audio routes start muted. Feedback protection covers device paths Patch Ribbon can identify, including Core Audio aggregate members. Close the window to keep routes running in the menu bar. Press **Control+Option+Shift+M** to toggle Safe Mute globally or use the menu-bar item.
-
-Run deterministic state and audio callback tests with `./macos/verify.sh`. Use `./macos/verify.sh output "Mac mini Speakers"` to confirm the device renders silent frames with Safe Mute engaged. Close Patch Ribbon before running the live verifier. It needs two stereo outputs and macOS recording permission for Patch Ribbon Verify. Opening a duplex device such as Omnibus A can also require microphone permission. It plays short stereo test tones on the donor and samples Patch Ribbon’s destination render callback immediately before it returns the mixed PCM to Core Audio.
+Run deterministic state and audio callback tests with `./macos/verify.sh`. Use `./macos/verify.sh output "Mac mini Speakers"` to confirm the device renders silent frames with Safe Mute engaged. Close Patch Ribbon before running the live verifier:
 
 ```sh
 open -n -W -a "$PWD/build/macos/Patch Ribbon Verify.app" \
@@ -63,11 +125,9 @@ open -n -W -a "$PWD/build/macos/Patch Ribbon Verify.app" \
   --args live "Mac mini Speakers" "Omnibus A"
 ```
 
-The `live` mode uses distinct application bundle identities. Run with `live-pid` for the process-ID control. The [Mac verification log](reports/patch-ribbon-macos-dft.log) records stereo isolation, summing, continuity through route edits, and Safe Mute at the destination render callback. Independent receiving-app capture, physical playback, and sleep/wake recovery are outside these results.
+The `live` mode uses distinct application bundle identities. Run with `live-pid` for the process-ID control. The [Mac verification log](reports/patch-ribbon-macos-dft.log) records stereo isolation, summing, continuity through route edits, and Safe Mute at the destination render callback. By default the local dev build is signed ad hoc; set `PATCH_RIBBON_SIGN_IDENTITY` to a Developer ID Application identity to enable hardened-runtime signing.
 
-By default the build is signed ad hoc for local testing. Set `PATCH_RIBBON_SIGN_IDENTITY` to an available Developer ID Application identity to enable hardened-runtime signing for the app bundle.
-
-## Unit tests, console utility & automated DFT audio verification
+### Unit tests, console utility & automated DFT audio verification (Windows)
 
 ```powershell
 # Run deterministic DSP, persistence, undo, feedback-guard & JSON unit tests
@@ -88,3 +148,5 @@ node tests/verify-route.cjs "<original output ID>" "<destination output ID>" bui
 ```
 
 See the [Windows acceptance record](WINDOWS-FIRST-ROUTE.md), the [installed Omnibus test ledger](OMNIBUS-3.1-VERIFICATION.md), and the [Windows and macOS release checklist](HANDOFF.md#omnibus-parity-checklist-for-the-finished-release).
+
+</details>
