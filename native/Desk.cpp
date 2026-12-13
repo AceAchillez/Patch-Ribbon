@@ -130,6 +130,9 @@ Desk::~Desk() {
     engine.reopen={};
     engine.toggleMute={};
     if (tray) tray->hide();
+    // Finish native hide events and model teardown before member caches expire.
+    hide();
+    delete pages;
 }
 
 void Desk::setupTray() {

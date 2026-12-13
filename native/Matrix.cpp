@@ -11,6 +11,7 @@ class GridModel final : public QAbstractTableModel {
 public:
     Desk& desk;
     QList<Object> rows;
+    QList<QIcon> rowIcons;
     QList<Column> cols;
     QHash<QPair<int,int>,QList<Object>> patches;
     bool expanded = false;
@@ -33,7 +34,7 @@ public:
     QVariant headerData(int index,Qt::Orientation orientation,int role) const override {
         const bool source = orientation==Qt::Vertical;
         auto item = source ? rows[index] : cols[index].output;
-        if (role==Qt::DecorationRole && source) return desk.appIcon(str(item,"exePath"));
+        if (role==Qt::DecorationRole && source) return rowIcons.value(index);
         if (role!=Qt::DisplayRole && role!=Qt::ToolTipRole) return {};
         auto name = str(item,source ? "sourceName" : "name");
         QString sub;
@@ -72,7 +73,15 @@ public:
             }
         }
         const bool reset = expanded!=split || rows!=next || cols!=columns;
-        if (reset) beginResetModel();
+        // Header layout can query decoration data even while the window closes.
+        // Capture implicitly shared icons with the rows instead of consulting the host.
+        if (reset) {
+            QList<QIcon> nextIcons;
+            nextIcons.reserve(next.size());
+            for (const auto& src:next) nextIcons.append(desk.appIcon(str(src,"exePath")));
+            beginResetModel();
+            rowIcons=std::move(nextIcons);
+        }
         rows=next;
         cols=columns;
         expanded=split;

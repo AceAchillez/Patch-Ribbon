@@ -25,7 +25,7 @@ struct Fixture final : Engine {
             Object{{"id","a"},{"name","Studio Headphones"},{"channels",5},{"sampleRate",48000},{"isDefault",true}},
             Object{{"id","b"},{"name","Broadcast Mix"},{"channels",2},{"sampleRate",48000},{"isVirtual",true}},
             Object{{"id","c"},{"name","Monitor Pair"},{"channels",2},{"sampleRate",48000}}}},
-           {"apps",Array{Object{{"pid",101},{"identityKey","music"},{"name","Music Player"},{"active",true},
+           {"apps",Array{Object{{"pid",101},{"exePath",QCoreApplication::applicationFilePath()},{"identityKey","music"},{"name","Music Player"},{"active",true},
                 {"endpoint","Studio Headphones"},{"endpointId","a"},{"streamCount",2}},
                 Object{{"pid",102},{"identityKey","call"},{"name","Voice Chat"},{"active",false}}}},
            {"inputs",Array{Object{{"id","mic"},{"name","Line / Mic Interface"},{"channels",4},{"sampleRate",48000},{"isDefault",true}}}},
