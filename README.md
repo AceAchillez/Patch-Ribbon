@@ -69,7 +69,7 @@ Switch live at any time (`Ctrl+M`) between horizontal console strips (**Simple V
 </p>
 
 - **Multi-route lock-free audio graph:** Route multiple applications (`VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK` on Windows / Core Audio Process Taps on macOS), **System Audio** (automatically excluding Patch Ribbon itself to prevent self-loops), and hardware microphones/interfaces (`Stereo / Left Mono / Right Mono` input modes) simultaneously — including 1-to-many splits, many-to-1 summing with soft limiting, 16-tap polyphase sinc resampling for cross-clock drift, and multichannel output pairs.
-- **Simple View + Channel Matrix:** 60 FPS `<canvas>` VFD RMS+peak meters (Pre-Fader Input, Post-Fader Send, and Output Bus Master), audio-taper faders (`−60 dB` to `+12 dB`, double-click for `0.0 dB`), smooth 15 ms Mute/Solo/Safe-Mute ramping, per-destination Solo, L↔R swap, Mono sum, 1-click Patch Recipes, and a docked Crosspoint Inspector.
+- **Simple View + Channel Matrix:** VFD RMS+peak meters (Pre-Fader Input, Post-Fader Send, and Output Bus Master), audio-taper faders (`−60 dB` to `+12 dB`, double-click for `0.0 dB`), smooth 15 ms Mute/Solo/Safe-Mute ramping, per-destination Solo, L↔R swap, Mono sum, 1-click Patch Recipes, and a docked Crosspoint Inspector.
 - **Live discovery, identity grouping & auto-recovery:** Groups multi-process apps (Chrome, Discord, Electron) into single entries, handles USB DAC/headset hot-plugs, auto-reattaches relaunched apps, and flags Windows Volume Mixer mutes with a 1-click **Unmute in Windows** rescue.
 - **6 Named Scene Snapshots, Undo & Background Tray / Menu Bar:** Crash-safe persistence (`%LOCALAPPDATA%\PatchRibbon\state.json` on Windows, `~/Library/Application Support/PatchRibbon/state.json` on macOS), `Ctrl+Z` / `Cmd+Z` engine-authoritative undo, and background tray / menu-bar operation when the window is closed.
 
@@ -88,32 +88,31 @@ Switch live at any time (`Ctrl+M`) between horizontal console strips (**Simple V
 
 ### Build and run on Windows 11 x64
 
-Requires CMake 3.24+, Visual Studio 2022 Build Tools (C++ workload + Windows SDK with `audioclientactivationparams.h`), Node.js 20+, and the `Microsoft.Web.WebView2` NuGet native SDK.
+The source tree now uses a shared native C++ interface built with Qt Widgets. The desktop builds no longer load the legacy frontend in `ui/`. The downloads above still refer to the published release.
+
+Install CMake 3.24+, Visual Studio 2022 Build Tools (C++ workload and Windows SDK), and Qt 6.8.3 for MSVC x64 with Qt SVG. Set the SDK path to match your installation. Node.js is only needed for the optional audio verification script.
 
 ```powershell
-# 1. Build the React + TypeScript VFD frontend
-cd ui
-npm install
-npm run build
-cd ..
-
-# 2. Configure and build the C++20 engine + WebView2 desktop app
-cmake -S . -B build -G "Visual Studio 17 2022" -A x64
+$qt = "C:/Qt/6.8.3/msvc2022_64"
+cmake -S . -B build -G "Visual Studio 17 2022" -A x64 "-DCMAKE_PREFIX_PATH=$qt"
 cmake --build build --config Release
-
-# 3. Launch Patch Ribbon
 .\build\Release\PatchRibbon.exe
+
+# Test the native controls using simulated devices
+cmake --build build --config Release --target patch-ribbon-ui-test
+$env:QT_PLUGIN_PATH = "$qt/plugins"
+$env:QT_QPA_FONTDIR = "$env:WINDIR/Fonts"
+.\build\Release\patch-ribbon-ui-test.exe -platform offscreen
 ```
 
 On Windows, add `--resume-saved-routes` to a sign-in shortcut to resume saved routes immediately when Patch Ribbon starts. This releases global Safe Mute for that launch. Route-level mutes and the Restore Routes on Launch setting still apply.
 
 ### Build and run on macOS
 
-The build targets macOS 14.2 or later and uses the host architecture. Live verification was on an Apple silicon Mac mini running macOS 27.2.1. Build with Xcode or Command Line Tools and Node.js 20 or later.
+The build targets macOS 14.2 or later and uses the host architecture. Install Xcode or Command Line Tools and Qt 6.11.3 for macOS with Qt SVG. Earlier Qt 6.8.3 builds crashed on exit in the Cocoa accessibility plugin during testing. Set PATCH_RIBBON_TEST_UI=1 to also run the native control tests.
 
 ```sh
-npm ci --prefix ui
-./macos/build.sh
+QT_ROOT="$HOME/Qt/6.11.3/macos" PATCH_RIBBON_TEST_UI=1 bash macos/build.sh
 open "build/macos/Patch Ribbon.app"
 ```
 

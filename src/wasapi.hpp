@@ -99,6 +99,17 @@ ComPtr<IMMDeviceEnumerator> makeEnumerator();
 Endpoint readEndpoint(IMMDevice* device, bool isCapture = false, const std::wstring& defaultId = {});
 std::vector<Endpoint> listEndpoints(IMMDeviceEnumerator* enumerator, DWORD states, EDataFlow flow = eRender);
 std::vector<Session> listSessions(IMMDeviceEnumerator* enumerator);
+
+// Owned by the control thread and destroyed before its COM apartment.
+class SessionInventory {
+public:
+    SessionInventory();
+    ~SessionInventory();
+    std::vector<Session> poll(IMMDeviceEnumerator* enumerator, bool refreshDevices);
+private:
+    struct Cache;
+    std::unique_ptr<Cache> cache;
+};
 bool setSessionMute(IMMDeviceEnumerator* enumerator, DWORD pid, const std::wstring& endpointId, bool mute);
 std::wstring processName(HANDLE process);
 std::wstring processFullPath(HANDLE process);

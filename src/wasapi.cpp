@@ -10,6 +10,7 @@
 #include <wrl/implements.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cerrno>
 #include <cwchar>
 #include <cwctype>
@@ -470,71 +471,180 @@ std::wstring friendlyAppName(const std::wstring& exePath, const std::wstring& fa
 }
 
 std::vector<Session> listSessions(IMMDeviceEnumerator* enumerator) {
-    const auto collection = devices(enumerator, DEVICE_STATE_ACTIVE, eRender);
-    UINT count = 0;
-    check(collection->GetCount(&count), L"Count playback devices");
-    const auto procs = snapshotProcesses();
+    return SessionInventory{}.poll(enumerator, true);
+}
+
+struct SessionInventory::Cache {
+    // Never call COM or touch control-thread objects in a notification.
+    class Changes final : public Microsoft::WRL::RuntimeClass<
+        Microsoft::WRL::RuntimeClassFlags<Microsoft::WRL::ClassicCom>,
+        IAudioSessionNotification, Microsoft::WRL::FtmBase> {
+    public:
+        std::atomic<bool> dirty{true};
+        STDMETHODIMP OnSessionCreated(IAudioSessionControl*) override {
+            dirty.store(true, std::memory_order_release);
+            return S_OK;
+        }
+    };
+    struct Stream {
+        ComPtr<IAudioSessionControl2> control;
+        ComPtr<ISimpleAudioVolume> volume;
+        ComPtr<IAudioMeterInformation> meter;
+    };
+    struct Device {
+        Endpoint endpoint;
+        ComPtr<IAudioSessionManager2> manager;
+        ComPtr<Changes> changes;
+        std::vector<Stream> streams;
+        ULONGLONG rescanAt = 0;
+
+        Device(Endpoint ep, ComPtr<IAudioSessionManager2> m)
+            : endpoint(std::move(ep)), manager(std::move(m)), changes(Microsoft::WRL::Make<Changes>()) {
+            if (changes && FAILED(manager->RegisterSessionNotification(changes.Get()))) changes.Reset();
+        }
+        ~Device() {
+            if (changes) manager->UnregisterSessionNotification(changes.Get());
+        }
+        bool refresh(ULONGLONG now) {
+            if (changes && !changes->dirty.exchange(false) && now < rescanAt) return true;
+            ComPtr<IAudioSessionEnumerator> list;
+            int count = 0;
+            // GetCount also starts notifications. When registration failed,
+            // keep the original 250 ms enumeration fallback.
+            if (FAILED(manager->GetSessionEnumerator(&list)) || FAILED(list->GetCount(&count))) return false;
+            streams.clear();
+            for (int i = 0; i < count; ++i) {
+                ComPtr<IAudioSessionControl> control;
+                Stream stream;
+                if (FAILED(list->GetSession(i, &control)) || FAILED(control.As(&stream.control))) continue;
+                control.As(&stream.volume);
+                control.As(&stream.meter);
+                streams.push_back(std::move(stream));
+            }
+            rescanAt = now + 2000;
+            return true;
+        }
+    };
+    struct Identity {
+        ULONGLONG created = 0, rootCreated = 0;
+        Handle process, root;
+        Session metadata;
+        std::wstring display;
+
+        bool stillRunning() const {
+            return process && WaitForSingleObject(process.get(), 0) == WAIT_TIMEOUT &&
+                (metadata.pid == metadata.rootPid ||
+                 (root && WaitForSingleObject(root.get(), 0) == WAIT_TIMEOUT));
+        }
+    };
+    std::vector<std::unique_ptr<Device>> devices;
+    std::unordered_map<DWORD, Identity> identities;
+    bool retry = true;
+};
+
+SessionInventory::SessionInventory() : cache(std::make_unique<Cache>()) {}
+SessionInventory::~SessionInventory() = default;
+
+std::vector<Session> SessionInventory::poll(IMMDeviceEnumerator* enumerator, bool refreshDevices) {
+    if (refreshDevices || cache->retry) {
+        const auto collection = devices(enumerator, DEVICE_STATE_ACTIVE, eRender);
+        UINT count = 0;
+        check(collection->GetCount(&count), L"Count playback devices");
+        cache->devices.clear();
+        cache->retry = false;
+        for (UINT index = 0; index < count; ++index) {
+            ComPtr<IMMDevice> device;
+            ComPtr<IAudioSessionManager2> manager;
+            if (FAILED(collection->Item(index, &device)) ||
+                FAILED(device->Activate(__uuidof(IAudioSessionManager2), CLSCTX_ALL, nullptr, &manager))) {
+                cache->retry = true;
+                continue;
+            }
+            cache->devices.push_back(std::make_unique<Cache::Device>(readEndpoint(device.Get()), std::move(manager)));
+        }
+    }
+    // Read live session values on every tick. Only resolve the process tree and
+    // executable resources when an identity is new or its original root exited.
+    std::unordered_map<DWORD, ProcNodeInfo> procs;
     std::vector<Session> sessions;
     const DWORD selfPid = GetCurrentProcessId();
-    for (UINT index = 0; index < count; ++index) {
-        ComPtr<IMMDevice> device;
-        ComPtr<IAudioSessionManager2> manager;
-        ComPtr<IAudioSessionEnumerator> sessionList;
-        if (FAILED(collection->Item(index, &device)) ||
-            FAILED(device->Activate(__uuidof(IAudioSessionManager2), CLSCTX_ALL, nullptr, &manager)) ||
-            FAILED(manager->GetSessionEnumerator(&sessionList))) continue;
-        const auto endpoint = readEndpoint(device.Get());
-        int sessionCount = 0;
-        if (FAILED(sessionList->GetCount(&sessionCount))) continue;
-        for (int number = 0; number < sessionCount; ++number) {
-            ComPtr<IAudioSessionControl> control;
-            ComPtr<IAudioSessionControl2> control2;
+    const auto now = GetTickCount64();
+    for (const auto& device : cache->devices) {
+        if (!device->refresh(now)) {
+            cache->retry = true;
+            continue;
+        }
+        const auto& endpoint = device->endpoint;
+        for (const auto& [control, vol, meter] : device->streams) {
             AudioSessionState state;
             DWORD pid = 0;
-            if (FAILED(sessionList->GetSession(number, &control)) || FAILED(control.As(&control2)) ||
-                FAILED(control->GetState(&state)) || state == AudioSessionStateExpired ||
-                control2->GetProcessId(&pid) != S_OK || pid == 0 || pid == selfPid) continue;
-            Handle process(OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid));
-            if (!process) continue;
-            Session s;
-            s.pid = pid;
-            s.exePath = processFullPath(process.get());
-            s.app = processName(process.get());
-
-            std::wstring resolvedPath = s.exePath;
-            std::wstring resolvedExe = s.app;
-            s.rootPid = resolveVerifiedRootPid(pid, procs, resolvedPath, resolvedExe);
-            if (!resolvedPath.empty()) s.exePath = resolvedPath;
-            if (!resolvedExe.empty()) s.app = resolvedExe;
-            s.identityKey = normalizeAppIdentity(s.exePath, s.app);
-
-            s.endpoint = endpoint.name;
-            s.endpointId = endpoint.id;
-            s.active = (state == AudioSessionStateActive);
-
+            if (FAILED(control->GetState(&state))) {
+                device->rescanAt = 0;
+                continue;
+            }
+            if (state == AudioSessionStateExpired ||
+                control->GetProcessId(&pid) != S_OK || pid == 0 || pid == selfPid) continue;
             LPWSTR rawDisplay = nullptr;
             std::wstring sessDisplay;
             if (SUCCEEDED(control->GetDisplayName(&rawDisplay)) && rawDisplay) {
                 std::unique_ptr<wchar_t, TaskMemoryDeleter> disp(rawDisplay);
                 sessDisplay = disp.get();
             }
-            s.displayName = friendlyAppName(s.exePath, s.app, sessDisplay);
+            auto& entry = cache->identities[pid];
+            auto& meta = entry.metadata;
+            // A retained process handle follows the original lifetime even
+            // when a numeric PID is reused. Fall back to creation times if
+            // SYNCHRONIZE access is unavailable for either process.
+            ULONGLONG created = 0, rootCreated = 0;
+            if (!entry.stillRunning() &&
+                (!processCreationTime(pid, created) || entry.created != created || !meta.pid ||
+                 (meta.rootPid != pid && (!processCreationTime(meta.rootPid, rootCreated) ||
+                                         rootCreated != entry.rootCreated)))) {
+                Handle process(OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, FALSE, pid));
+                const bool waitable = bool(process);
+                if (!process) process.reset(OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid));
+                if (!process) continue;
+                if (procs.empty()) procs = snapshotProcesses();
+                meta.pid = pid;
+                meta.exePath = processFullPath(process.get());
+                meta.app = processName(process.get());
+                meta.rootPid = resolveVerifiedRootPid(pid, procs, meta.exePath, meta.app);
+                meta.identityKey = normalizeAppIdentity(meta.exePath, meta.app);
+                meta.displayName.clear();
+                entry.created = created;
+                entry.rootCreated = 0;
+                entry.process = waitable ? std::move(process) : Handle{};
+                entry.root.reset();
+                if (meta.rootPid != pid) {
+                    entry.root.reset(OpenProcess(SYNCHRONIZE, FALSE, meta.rootPid));
+                    processCreationTime(meta.rootPid, entry.rootCreated);
+                }
+            }
+            if (entry.display != sessDisplay || meta.displayName.empty()) {
+                meta.displayName = friendlyAppName(meta.exePath, meta.app, sessDisplay);
+                entry.display = sessDisplay;
+            }
+            Session s = meta;
+            s.endpoint = endpoint.name;
+            s.endpointId = endpoint.id;
+            s.active = (state == AudioSessionStateActive);
 
-            ComPtr<ISimpleAudioVolume> vol;
-            if (SUCCEEDED(control.As(&vol))) {
+            if (vol) {
                 BOOL m = FALSE;
                 float v = 1.0f;
                 if (SUCCEEDED(vol->GetMute(&m))) s.muted = (m != FALSE);
                 if (SUCCEEDED(vol->GetMasterVolume(&v))) s.volume = v;
             }
-            ComPtr<IAudioMeterInformation> meter;
-            if (SUCCEEDED(control.As(&meter))) {
+            if (meter) {
                 float pk = 0.0f;
                 if (SUCCEEDED(meter->GetPeakValue(&pk))) s.peak = pk;
             }
             sessions.push_back(std::move(s));
         }
     }
+    std::erase_if(cache->identities, [&](const auto& pair) {
+        return std::none_of(sessions.begin(), sessions.end(), [&](const Session& s) { return s.pid == pair.first; });
+    });
     return sessions;
 }
 

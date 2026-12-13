@@ -5,6 +5,10 @@
 #define MyAppURL "https://github.com/AceAchillez/Patch-Ribbon"
 #define MyAppExeName "PatchRibbon.exe"
 
+#ifndef BuildDir
+#define BuildDir "..\build\Release"
+#endif
+
 [Setup]
 AppId={{8F6C3D52-64A2-48C0-9E2E-8A5432F23DB1}
 AppName={#MyAppName}
@@ -39,10 +43,20 @@ Name: "english"; MessagesFile: "compiler:Default.isl"
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"
 
 [Files]
-Source: "..\build\Release\PatchRibbon.exe"; DestDir: "{app}"; Flags: ignoreversion
-Source: "..\build\Release\ui\*"; DestDir: "{app}\ui"; Flags: ignoreversion recursesubdirs createallsubdirs
+Source: "{#BuildDir}\PatchRibbon.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#BuildDir}\Qt6*.dll"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#BuildDir}\msvcp140*.dll"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#BuildDir}\concrt140.dll"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#BuildDir}\vcruntime140*.dll"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#BuildDir}\platforms\*.dll"; DestDir: "{app}\platforms"; Flags: ignoreversion
+Source: "{#BuildDir}\iconengines\*.dll"; DestDir: "{app}\iconengines"; Flags: ignoreversion
+Source: "{#BuildDir}\styles\*.dll"; DestDir: "{app}\styles"; Flags: ignoreversion
+Source: "{#BuildDir}\imageformats\*.dll"; DestDir: "{app}\imageformats"; Flags: ignoreversion
+Source: "{#BuildDir}\patch-ribbon.exe"; DestDir: "{app}\cli"; Flags: ignoreversion
+Source: "{#BuildDir}\msvcp140*.dll"; DestDir: "{app}\cli"; Flags: ignoreversion
+Source: "{#BuildDir}\concrt140.dll"; DestDir: "{app}\cli"; Flags: ignoreversion
+Source: "{#BuildDir}\vcruntime140*.dll"; DestDir: "{app}\cli"; Flags: ignoreversion
 Source: "..\Patch-Ribbon-User-Manual.pdf"; DestDir: "{app}"; Flags: ignoreversion
-Source: "..\build\Release\patch-ribbon.exe"; DestDir: "{app}\cli"; Flags: ignoreversion
 
 [Icons]
 Name: "{autoprograms}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"

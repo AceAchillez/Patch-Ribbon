@@ -8,6 +8,9 @@ NS_ASSUME_NONNULL_BEGIN
 - (NSArray<NSDictionary *> *)endpointsForInput:(BOOL)input;
 - (NSArray<NSDictionary *> *)applications;
 - (void)rebuildWithRoutes:(NSArray<NSDictionary *> *)routes;
+- (void)rebuildWithRoutes:(NSArray<NSDictionary *> *)routes inputs:(NSArray *)inputs outputs:(NSArray *)outputs;
+- (BOOL)hasMeterSources;
+- (BOOL)hasPendingDrains;
 - (void)updateMixWithRoutes:(NSArray<NSDictionary *> *)routes;
 - (NSDictionary *)statusForRoute:(NSString *)routeID;
 - (NSDictionary *)meters;

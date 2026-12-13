@@ -1,8 +1,5 @@
 #include "engine.hpp"
 
-#include <objidl.h>
-#include <gdiplus.h>
-#include <shellapi.h>
 #include <shlobj.h>
 #include <tlhelp32.h>
 
@@ -91,52 +88,6 @@ struct AtomicMeter {
         rmsL.store(0.0f, std::memory_order_relaxed);
         rmsR.store(0.0f, std::memory_order_relaxed);
     }
-};
-
-std::string base64Encode(const BYTE* data, std::size_t len) {
-    static constexpr char kTable[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    std::string out;
-    out.reserve(((len + 2) / 3) * 4);
-    for (std::size_t i = 0; i < len; i += 3) {
-        const unsigned v = (static_cast<unsigned>(data[i]) << 16) |
-            ((i + 1 < len ? static_cast<unsigned>(data[i + 1]) : 0u) << 8) |
-            (i + 2 < len ? static_cast<unsigned>(data[i + 2]) : 0u);
-        out.push_back(kTable[(v >> 18) & 63]);
-        out.push_back(kTable[(v >> 12) & 63]);
-        out.push_back(i + 1 < len ? kTable[(v >> 6) & 63] : '=');
-        out.push_back(i + 2 < len ? kTable[v & 63] : '=');
-    }
-    return out;
-}
-
-bool findPngEncoderClsid(CLSID* outClsid) {
-    UINT num = 0, size = 0;
-    Gdiplus::GetImageEncodersSize(&num, &size);
-    if (!size) return false;
-    std::vector<BYTE> buf(size);
-    auto* encoders = reinterpret_cast<Gdiplus::ImageCodecInfo*>(buf.data());
-    if (Gdiplus::GetImageEncoders(num, size, encoders) != Gdiplus::Ok) return false;
-    for (UINT i = 0; i < num; ++i) {
-        if (encoders[i].MimeType && std::wstring_view(encoders[i].MimeType) == L"image/png") {
-            *outClsid = encoders[i].Clsid;
-            return true;
-        }
-    }
-    return false;
-}
-
-class GdiPlusSession {
-public:
-    GdiPlusSession() {
-        Gdiplus::GdiplusStartupInput input;
-        ok = (Gdiplus::GdiplusStartup(&token, &input, nullptr) == Gdiplus::Ok);
-    }
-    ~GdiPlusSession() {
-        if (ok) Gdiplus::GdiplusShutdown(token);
-    }
-    bool ok = false;
-private:
-    ULONG_PTR token = 0;
 };
 
 inline uint32_t packChannels(unsigned chL, unsigned chR) {
@@ -472,7 +423,7 @@ private:
         }
 
         DWORD backoffMs = 500;
-        std::vector<StereoFrame> scratch(8192);
+        std::vector<StereoFrame> scratch;
 
         for (;;) {
             if (WaitForSingleObject(stopEvent.get(), 0) == WAIT_OBJECT_0) return;
@@ -510,6 +461,7 @@ private:
                     check(pcmClient->SetEventHandle(capEvent.get()), L"Set capture event");
                     ComPtr<IAudioCaptureClient> capture;
                     check(pcmClient->GetService(IID_PPV_ARGS(&capture)), L"Get capture service");
+                    scratch.resize(8192); // Only PCM conversion needs a copy.
                     check(pcmClient->Start(), L"Start app capture");
                     streamRate.store(engineSampleRate, std::memory_order_relaxed);
                     backoffMs = 500;
@@ -607,7 +559,7 @@ private:
                 }
                 auto device = openEndpoint(enumerator.Get(), captureEndpointId);
                 CaptureDevice cap(device.Get(), engineSampleRate);
-                scratch.resize(std::max<std::size_t>(4096, static_cast<std::size_t>(cap.bufferFrames) * 2));
+                scratch.resize(cap.bufferFrames);
                 streamRate.store(cap.rate, std::memory_order_relaxed);
                 streamChannels.store(cap.channels, std::memory_order_relaxed);
                 cap.start();
@@ -779,7 +731,7 @@ private:
                     const unsigned outRate = std::max(8000u, renderer.renderRate);
 
                     // Pre-size scratch buffers once at stream open (zero audio-loop allocations)
-                    routeScratch.resize(std::max<std::size_t>(4096, static_cast<std::size_t>(renderer.bufferFrames) * 2));
+                    routeScratch.resize(renderer.bufferFrames);
                     mixScratch.resize(routeScratch.size() * outCh);
 
                     streamRate.store(outRate, std::memory_order_relaxed);
@@ -843,21 +795,32 @@ private:
                             const bool chBad = (chL >= outCh || chR >= outCh);
                             f->channelUnavailable.store(chBad, std::memory_order_relaxed);
 
+                            const bool routeMuted = f->muted.load(std::memory_order_relaxed);
+                            const bool routeSolo = f->solo.load(std::memory_order_relaxed);
+                            const float targetGate = (!active || chBad || globalMute || routeMuted || (soloActive && !routeSolo))
+                                ? 0.0f : 1.0f;
+                            const bool closed = targetGate == 0 && f->currentGateGain == 0;
                             const auto pullRes = (active || (retiring && f->currentGateGain > 0.0001f))
-                                ? f->resampler.pull(f->ring, routeScratch.data(), nFrames, f->underruns, f->hardResets)
+                                ? f->resampler.pull(f->ring, closed ? nullptr : routeScratch.data(), nFrames, f->underruns, f->hardResets)
                                 : AdaptiveResampler::PullResult{};
 
                             f->sourceStarved.store(pullRes.isStarved, std::memory_order_relaxed);
                             f->measuredFillFrames.store(static_cast<unsigned>(pullRes.measuredFill), std::memory_order_relaxed);
                             f->driftPpm.store(static_cast<float>(pullRes.currentTrimPpm), std::memory_order_relaxed);
 
-                            const bool routeMuted = f->muted.load(std::memory_order_relaxed);
-                            const bool routeSolo = f->solo.load(std::memory_order_relaxed);
-                            const float targetGate = (!active || chBad || globalMute || routeMuted || (soloActive && !routeSolo))
-                                ? 0.0f : 1.0f;
                             const float targetFader = dbToLinear(f->gainDb.load(std::memory_order_relaxed));
 
-                            if (!pullRes.hasAudio && f->currentGateGain <= 0.0f && targetGate <= 0.0f) {
+                            if (closed) {
+                                // Preserve fader smoothing during mute, including a gain edit.
+                                if (pullRes.hasAudio) {
+                                    float fader = f->smoothedFaderLinear;
+                                    for (std::size_t i = 0; i < nFrames; ++i) {
+                                        const float next = fader + faderAlpha * (targetFader - fader);
+                                        if (next == fader) break;
+                                        fader = next;
+                                    }
+                                    f->smoothedFaderLinear = fader;
+                                }
                                 if (retiring) f->retiredFadeDone.store(true, std::memory_order_release);
                                 f->signalPresent.store(false, std::memory_order_relaxed);
                                 f->outputMeter.report(0.0f, 0.0f, 0.0f, 0.0f);
@@ -1010,7 +973,6 @@ bool RoutingEngine::isFeedbackOrLoopRisk(SourceKind kind, std::wstring_view srcN
 
 RoutingEngine::RoutingEngine(EngineOptions opts)
     : options(std::move(opts)), stopControlEvent(makeEvent(true)), wakeControlEvent(makeEvent(false)) {
-    static GdiPlusSession gdiplus;
     snapshots.resize(6);
     for (int i = 0; i < 6; ++i) {
         snapshots[i].slot = i + 1;
@@ -1046,6 +1008,10 @@ void RoutingEngine::notifyTopologyChanged() {
     SetEvent(wakeControlEvent.get());
 }
 
+void RoutingEngine::setWindowVisible(bool visible) {
+    if (windowVisible.exchange(visible) != visible) notifyTopologyChanged();
+}
+
 void RoutingEngine::advanceIdFloorLocked(const std::vector<RouteConfig>& list) {
     uint64_t hi = nextRouteSeq.load(std::memory_order_relaxed);
     for (const auto& r : list) {
@@ -1065,6 +1031,7 @@ void RoutingEngine::pushUndoLocked(std::string label) {
 }
 
 void RoutingEngine::markStateDirtyLocked() {
+    if (!windowVisible.load()) notifyTopologyChanged();
     graphRevision.fetch_add(1, std::memory_order_relaxed);
     if (activeSceneSlot > 0) sceneModified = true;
     if (options.persistState || !options.statePathOverride.empty()) {
@@ -1084,16 +1051,39 @@ void RoutingEngine::controlLoop() {
         });
 
         const HANDLE events[] = {stopControlEvent.get(), wakeControlEvent.get()};
+        SessionInventory inventory;
+        ULONGLONG refreshAt = 0;
+        uint64_t lastGeneration = 0;
         for (;;) {
+            // An empty tray session has no stream to maintain. Never suspend
+            // pending saves, offline routes, or the app-relaunch monitor.
+            bool idle = false;
+            if (!windowVisible.load()) {
+                std::lock_guard lock(mutex);
+                idle = routes.empty() && !stateDirty;
+            }
+            if (idle) {
+                refreshAt = 0;
+                if (WaitForMultipleObjects(ARRAYSIZE(events), events, FALSE, INFINITE) == WAIT_OBJECT_0) return;
+                continue;
+            }
             std::vector<std::shared_ptr<SourceNode>> retireSrc;
             std::vector<std::shared_ptr<DestNode>> retireDst;
             Json pendingSaveDoc;
             bool shouldSaveNow = false;
 
             try {
-                auto nextOutputs = listEndpoints(enumerator.Get(), DEVICE_STATE_ACTIVE, eRender);
-                auto nextInputs = listEndpoints(enumerator.Get(), DEVICE_STATE_ACTIVE, eCapture);
-                auto nextSessions = listSessions(enumerator.Get());
+                const auto generation = deviceEventGen.load(std::memory_order_acquire);
+                const auto now = GetTickCount64();
+                // Hot-plug/default/format notifications wake this thread immediately.
+                // Periodic reconciliation also covers lost device notifications.
+                const bool refresh = generation != lastGeneration || now >= refreshAt;
+                std::vector<Endpoint> nextOutputs, nextInputs;
+                if (refresh) {
+                    nextOutputs = listEndpoints(enumerator.Get(), DEVICE_STATE_ACTIVE, eRender);
+                    nextInputs = listEndpoints(enumerator.Get(), DEVICE_STATE_ACTIVE, eCapture);
+                }
+                auto nextSessions = inventory.poll(enumerator.Get(), refresh);
 
                 std::sort(nextOutputs.begin(), nextOutputs.end(), [](const Endpoint& a, const Endpoint& b) {
                     if (a.isDefault != b.isDefault) return a.isDefault;
@@ -1151,8 +1141,12 @@ void RoutingEngine::controlLoop() {
                 });
 
                 std::lock_guard lock(mutex);
-                cachedOutputs = std::move(nextOutputs);
-                cachedInputs = std::move(nextInputs);
+                if (refresh) {
+                    cachedOutputs = std::move(nextOutputs);
+                    cachedInputs = std::move(nextInputs);
+                    lastGeneration = generation;
+                    refreshAt = now + 15000;
+                }
                 cachedSessions = std::move(nextSessions);
                 cachedApps = std::move(grouped);
 
@@ -1802,79 +1796,6 @@ bool RoutingEngine::hasRouteError(const std::string& id, std::wstring& outReason
         }
     }
     return false;
-}
-
-std::string RoutingEngine::getAppIconDataUrl(const std::wstring& exePath) {
-    if (exePath.empty()) return {};
-    {
-        std::lock_guard lock(iconMutex);
-        if (auto it = iconCache.find(exePath); it != iconCache.end()) return it->second;
-    }
-
-    std::string result;
-    SHFILEINFOW sfi{};
-    if (SHGetFileInfoW(exePath.c_str(), 0, &sfi, sizeof(sfi), SHGFI_ICON | SHGFI_LARGEICON) && sfi.hIcon) {
-        CLSID pngClsid{};
-        if (findPngEncoderClsid(&pngClsid)) {
-            std::unique_ptr<Gdiplus::Bitmap> bmp(Gdiplus::Bitmap::FromHICON(sfi.hIcon));
-            if (bmp && bmp->GetLastStatus() == Gdiplus::Ok) {
-                ComPtr<IStream> stream;
-                if (SUCCEEDED(CreateStreamOnHGlobal(nullptr, TRUE, &stream))) {
-                    if (bmp->Save(stream.Get(), &pngClsid, nullptr) == Gdiplus::Ok) {
-                        HGLOBAL hMem = nullptr;
-                        if (SUCCEEDED(GetHGlobalFromStream(stream.Get(), &hMem)) && hMem) {
-                            const SIZE_T bytes = GlobalSize(hMem);
-                            const auto* ptr = static_cast<const BYTE*>(GlobalLock(hMem));
-                            if (ptr && bytes > 0) {
-                                result = "data:image/png;base64," + base64Encode(ptr, bytes);
-                            }
-                            if (ptr) GlobalUnlock(hMem);
-                        }
-                    }
-                }
-            }
-        }
-        DestroyIcon(sfi.hIcon);
-    }
-
-    std::lock_guard lock(iconMutex);
-    iconCache.emplace(exePath, result);
-    return result;
-}
-
-void RoutingEngine::resetIconDelivery() {
-    std::lock_guard lock(iconMutex);
-    deliveredIcons.clear();
-}
-
-Json RoutingEngine::takePendingIconsJson() {
-    std::vector<std::wstring> paths;
-    {
-        std::lock_guard lock(mutex);
-        for (const auto& g : cachedApps) {
-            if (!g.exePath.empty()) paths.push_back(g.exePath);
-        }
-    }
-    Json batch = Json::object();
-    bool any = false;
-    for (const auto& p : paths) {
-        bool already = false;
-        {
-            std::lock_guard lock(iconMutex);
-            already = (deliveredIcons.find(p) != deliveredIcons.end());
-        }
-        if (already) continue;
-        const std::string dataUrl = getAppIconDataUrl(p);
-        {
-            std::lock_guard lock(iconMutex);
-            deliveredIcons.insert(p);
-        }
-        if (!dataUrl.empty()) {
-            batch[toUtf8(p)] = dataUrl;
-            any = true;
-        }
-    }
-    return any ? batch : Json(nullptr);
 }
 
 Json RoutingEngine::getFullStateJson() {

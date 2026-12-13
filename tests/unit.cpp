@@ -70,8 +70,8 @@ void testSpscRingStress() {
     std::cout << "[PASS] SPSC 1M-frame stress & overrun safety\n";
 }
 
-// 2. 4-point Cubic Hermite resampler HF flatness under +150 ppm drift & paused-app starvation
-void testCubicHermiteDriftAndStarvation() {
+// 2. Sinc resampler HF flatness under +150 ppm drift & paused-app starvation
+void testSincDriftAndStarvation() {
     StereoRing ring;
     AdaptiveResampler resampler;
     resampler.configure(48000, 48000, 768);
@@ -106,7 +106,8 @@ void testCubicHermiteDriftAndStarvation() {
     require(overruns.load() == 0 && underruns.load() == 0 && hardResets.load() == 0,
         "Drift run should have zero overruns, underruns, or hard resets");
     const double rippleDb = 20.0 * std::log10(maxPeak / std::max(1e-6, minPeak));
-    require(rippleDb < 0.35, "15 kHz HF amplitude ripple exceeded 0.35 dB under +150 ppm drift");
+    require(minPeak > 0.45 && maxPeak < 0.55 && rippleDb < 0.35,
+        "15 kHz signal missing, out of range, or ripple exceeded 0.35 dB under +150 ppm drift");
 
     // Verify paused-app starvation freezes PI and does NOT inflate underruns
     const unsigned underrunsBeforePause = underruns.load();
@@ -187,6 +188,30 @@ void testRouteIdsAndAtomicBackup() {
     std::cout << "[PASS] Route ID uniqueness, .bak recovery, and Engine Undo\n";
 }
 
+void testHiddenSave() {
+    const auto dir = std::filesystem::temp_directory_path() /
+        ("patch-ribbon-hidden-" + std::to_string(GetCurrentProcessId()) + "-" + std::to_string(GetTickCount64()));
+    const auto path = dir / "state.json";
+    {
+        EngineOptions opts;
+        opts.statePathOverride = path.wstring();
+        RoutingEngine engine(opts);
+        engine.setWindowVisible(false);
+        Sleep(350);
+        engine.setRestoreOnLaunch(false);
+        for (int i = 0; i < 60 && !std::filesystem::exists(path); ++i) Sleep(50);
+        std::ifstream file(path);
+        std::string contents((std::istreambuf_iterator<char>(file)), {});
+        auto doc = Json::parse(contents);
+        require(doc.find("restoreOnLaunch") && !doc.find("restoreOnLaunch")->asBool(true),
+            "hidden workspace must save a pending edit before teardown");
+        engine.setWindowVisible(true);
+        engine.setWindowVisible(false);
+    }
+    std::filesystem::remove_all(dir);
+    std::cout << "[PASS] Empty hidden workspace wakes for a debounced save and shutdown\n";
+}
+
 // 5. Feedback guard + JSON depth & surrogate pair hardening
 void testGuardAndJson() {
     require(RoutingEngine::isFeedbackOrLoopRisk(SourceKind::CaptureDevice, L"USB Mic", L"Speakers"),
@@ -214,15 +239,43 @@ void testGuardAndJson() {
     require(threw, "JSON depth > 64 must throw");
     std::cout << "[PASS] Feedback/loop guard & JSON surrogate/depth hardening\n";
 }
+// Optional integration mode. Start before verify-route.cjs and keep this
+// engine alive past fixture exit to exercise the persistent session cache.
+void watchFixtureSessions() {
+    EngineOptions opts;
+    opts.persistState = false;
+    RoutingEngine engine(opts);
+    bool playing = false;
+    auto deadline = GetTickCount64() + 30000;
+    for (;;) {
+        auto state = engine.getFullStateJson();
+        bool found = false;
+        for (const auto& app : state.find("apps")->arr()) {
+            if (app.find("exe")->asString() == "patch-ribbon-signal.exe" && app.find("active")->asBool()) {
+                found = true;
+                if (app.find("streamCount")->asUint() >= 2) playing = true;
+            }
+        }
+        if (playing && !found) break;
+        require(GetTickCount64() < deadline, "fixture sessions did not appear and disappear");
+        Sleep(100);
+    }
+    std::cout << "[PASS] Live app discovery, grouping and exit in a running engine\n";
+}
 } // namespace
 
-int main() {
+int main(int argc, char** argv) {
     try {
+        if (argc == 2 && std::string_view(argv[1]) == "--watch-fixtures") {
+            watchFixtureSessions();
+            return 0;
+        }
         testSpscRingStress();
-        testCubicHermiteDriftAndStarvation();
+        testSincDriftAndStarvation();
         testNominalRateConversion();
         testRouteIdsAndAtomicBackup();
         testGuardAndJson();
+        testHiddenSave();
         std::cout << "ALL PATCH RIBBON UNIT TESTS PASSED\n";
         return 0;
     } catch (const std::exception& e) {

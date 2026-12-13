@@ -10,7 +10,6 @@
 #include <string>
 #include <thread>
 #include <unordered_map>
-#include <unordered_set>
 #include <vector>
 
 namespace patch_ribbon {
@@ -93,11 +92,10 @@ public:
     bool recallSnapshot(int slot);
     void clearSnapshot(int slot);
 
-    // State & telemetry serialization for WebView2 bridge
+    // State and telemetry snapshots for UI and CLI clients
     Json getFullStateJson();
     Json getMetersJson();
-    Json takePendingIconsJson();
-    void resetIconDelivery();
+    void setWindowVisible(bool visible);
 
     // Readiness query (for console/verification harness)
     bool isRouteRunning(const std::string& id) const;
@@ -106,9 +104,6 @@ public:
     // Persistence (atomic LocalAppData with .bak fallback)
     void flushStateNow();
     void loadStateFromDisk();
-
-    // Icon cache helper (exePath -> data:image/png;base64,...)
-    std::string getAppIconDataUrl(const std::wstring& exePath);
 
     // Exposed for unit tests
     static uint64_t parseNumericRouteId(const std::string& id);
@@ -175,6 +170,7 @@ private:
     std::atomic<uint64_t> nextRouteSeq{1};
     std::atomic<uint64_t> graphRevision{1};
     std::atomic<uint64_t> deviceEventGen{0};
+    std::atomic<bool> windowVisible{true};
 
     // Debounced persistence state (guarded by mutex)
     bool stateDirty = false;
@@ -195,11 +191,6 @@ private:
     std::unordered_map<std::string, std::shared_ptr<SourceNode>> sourceNodes;
     std::unordered_map<std::wstring, std::shared_ptr<DestNode>> destNodes;
     std::vector<SnapshotSlot> snapshots;
-
-    // Icon cache & incremental delivery tracking
-    std::mutex iconMutex;
-    std::unordered_map<std::wstring, std::string> iconCache;
-    std::unordered_set<std::wstring> deliveredIcons;
 };
 
 } // namespace patch_ribbon

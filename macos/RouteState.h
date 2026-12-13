@@ -8,6 +8,7 @@
 - (instancetype)initWithStateURL:(NSURL *)url asynchronousGraph:(BOOL)asynchronous;
 - (BOOL)handleCommand:(NSDictionary *)message;
 - (void)refreshInventory;
+- (BOOL)hasRoutes;
 - (NSDictionary *)snapshot;
 - (void)flush;
 @end

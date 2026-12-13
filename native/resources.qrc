@@ -1,0 +1,5 @@
+<RCC><qresource prefix="/">
+  <file alias="icon.png">../assets/patch-ribbon-icon-512.png</file>
+  <file alias="recipe.svg">../assets/patch-ribbon-recipe-spot.svg</file>
+  <file>down.svg</file>
+</qresource></RCC>

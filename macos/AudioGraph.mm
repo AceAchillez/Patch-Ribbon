@@ -121,14 +121,20 @@ struct Level {
 
 struct DownsampleFilter {
     static constexpr unsigned taps = 65;
-    std::array<float, taps> kernel{};
-    std::array<StereoFrame, 128> history{};
-    unsigned cursor = 0;
-    bool active = false;
+    // Keep the tail contiguous across callbacks so adjacent outputs can be
+    // filtered in parallel, without a wrap or gather on each of the 65 taps.
+    static constexpr unsigned tail = 2 * (taps - 1);
+    struct State {
+        std::array<float, taps> kernel{};
+        std::array<float, tail> previous{};
+    };
+    std::unique_ptr<State> state;
 
     void configure(unsigned sourceRate, unsigned destinationRate) {
+        state.reset();
         if (sourceRate <= destinationRate) return;
-        active = true;
+        state = std::make_unique<State>();
+        auto &kernel = state->kernel;
         const double cutoff = 0.47 * destinationRate / sourceRate;
         double total = 0;
         for (unsigned i = 0; i < taps; ++i) {
@@ -143,17 +149,40 @@ struct DownsampleFilter {
         for (auto &value : kernel) value /= static_cast<float>(total);
     }
 
-    StereoFrame process(StereoFrame frame) {
-        if (!active) return frame;
-        history[cursor] = frame;
-        StereoFrame filtered{};
-        for (unsigned i = 0; i < taps; ++i) {
-            auto sample = history[(cursor - i) & 127u];
-            filtered.left += sample.left * kernel[i];
-            filtered.right += sample.right * kernel[i];
+    void process(StereoFrame *frames, unsigned count) {
+        if (!state) return;
+        const auto &kernel = state->kernel;
+        std::array<float, tail + 2 * blockSize> history;
+        std::memcpy(history.data(), state->previous.data(), tail * sizeof(float));
+        const unsigned n = 2 * count;
+        std::memcpy(history.data() + tail, frames, n * sizeof(float));
+        unsigned j = 0;
+#if defined(__aarch64__)
+        for (; j + 16 <= n; j += 16) {
+            float32x4_t a{}, b{}, c{}, d{};
+            for (unsigned i = 0; i < taps; ++i) {
+                auto *x = history.data() + tail + j - 2 * i;
+                a = vfmaq_n_f32(a, vld1q_f32(x), kernel[i]);
+                b = vfmaq_n_f32(b, vld1q_f32(x + 4), kernel[i]);
+                c = vfmaq_n_f32(c, vld1q_f32(x + 8), kernel[i]);
+                d = vfmaq_n_f32(d, vld1q_f32(x + 12), kernel[i]);
+            }
+            auto *out = frames + j / 2;
+            std::memcpy(out, &a, sizeof(a));
+            std::memcpy(out + 2, &b, sizeof(b));
+            std::memcpy(out + 4, &c, sizeof(c));
+            std::memcpy(out + 6, &d, sizeof(d));
         }
-        cursor = (cursor + 1) & 127u;
-        return filtered;
+#endif
+        for (; j < n; j += 2) {
+            StereoFrame filtered{};
+            for (unsigned i = 0; i < taps; ++i) {
+                filtered.left += history[tail + j - 2 * i] * kernel[i];
+                filtered.right += history[tail + j + 1 - 2 * i] * kernel[i];
+            }
+            frames[j / 2] = filtered;
+        }
+        std::memcpy(state->previous.data(), history.data() + n, tail * sizeof(float));
     }
 };
 
@@ -294,12 +323,13 @@ OSStatus capture(AudioObjectID, const AudioTimeStamp *, const AudioBufferList *i
             for (unsigned n = 0; n < count; ++n) {
                 const float l = clean(left.samples[(offset + n) * left.stride]);
                 const float r = clean(right.samples[(offset + n) * right.stride]);
-                samples[n] = feed->antiAlias.process({l, r});
+                samples[n] = {l, r};
                 peakL = std::max(peakL, std::abs(l));
                 peakR = std::max(peakR, std::abs(r));
                 sumL += l * l;
                 sumR += r * r;
             }
+            feed->antiAlias.process(samples.data(), count);
             feed->ring.push(samples.data(), count, feed->overruns);
         }
         feed->input.set(peakL, peakR, sumL, sumR, std::max(frames, 1u));
@@ -352,9 +382,12 @@ OSStatus render(AudioObjectID, [[maybe_unused]] const AudioTimeStamp *time, cons
         float peakL = 0, peakR = 0, sumL = 0, sumR = 0;
         for (unsigned offset = 0; offset < frames; offset += blockSize) {
             const unsigned count = std::min(blockSize, frames - offset);
-            auto pull = feed->resampler.pull(feed->ring, samples.data(), count, feed->underruns, feed->resets);
+            const bool closed = !feed->rampRemaining && feed->currentGain == 0;
+            auto pull = feed->resampler.pull(feed->ring, closed ? nullptr : samples.data(),
+                                             count, feed->underruns, feed->resets);
             feed->fill.store(static_cast<unsigned>(pull.measuredFill), std::memory_order_relaxed);
             feed->drift.store(static_cast<float>(pull.currentTrimPpm), std::memory_order_relaxed);
+            if (closed) continue;
             for (unsigned n = 0; n < count; ++n) {
                 if (feed->rampRemaining) {
                     feed->currentGain += feed->rampStep;
@@ -509,8 +542,7 @@ NSString *enclosingApplication(pid_t pid) {
     return enclosing.location != NSNotFound ? [executable substringToIndex:enclosing.location + 4] : @"";
 }
 
-NSString *identityForProcess(AudioObjectID process, pid_t pid) {
-    NSString *application = enclosingApplication(pid);
+NSString *identityForProcess(AudioObjectID process, pid_t pid, NSString *application) {
     if (application.length) {
         NSString *bundle = [NSBundle bundleWithPath:application].bundleIdentifier;
         if (bundle.length) return bundle;
@@ -534,22 +566,25 @@ AudioObjectID ownProcessObject() {
     return object;
 }
 
-NSArray<NSNumber *> *tapProcesses(NSDictionary *route, bool system) {
-    if (system) {
-        auto self = ownProcessObject();
-        return self == kAudioObjectUnknown ? @[] : @[@(self)];
-    }
-    NSMutableArray *objects = [NSMutableArray array];
-    NSString *identity = route[@"sourceIdentityKey"];
+NSDictionary *tapProcessIndex() {
+    NSMutableDictionary<NSString *, NSMutableArray *> *index = [NSMutableDictionary dictionary];
     for (auto object : objectList(systemObject, kAudioHardwarePropertyProcessObjectList)) {
         pid_t pid = property<pid_t>(object, kAudioProcessPropertyPID);
         if (pid <= 0 || pid == getpid()) continue;
-        if (identity.length && [identityForProcess(object, pid) isEqualToString:identity]) [objects addObject:@(object)];
+        NSString *identity = identityForProcess(object, pid, enclosingApplication(pid));
+        if (identity.length) {
+            NSString *key = [@"app:" stringByAppendingString:identity];
+            if (!index[key]) index[key] = [NSMutableArray array];
+            [index[key] addObject:@(object)];
+        }
 #ifdef PATCH_RIBBON_VERIFY
-        if (!identity.length && pid == [route[@"sourcePid"] intValue]) [objects addObject:@(object)];
+        NSString *pidKey = [NSString stringWithFormat:@"pid:%d", pid];
+        if (!index[pidKey]) index[pidKey] = [NSMutableArray array];
+        [index[pidKey] addObject:@(object)];
 #endif
     }
-    return [objects sortedArrayUsingSelector:@selector(compare:)];
+    for (NSMutableArray *objects in index.allValues) [objects sortUsingSelector:@selector(compare:)];
+    return index;
 }
 
 NSArray<NSString *> *aggregateMembers(AudioObjectID device) {
@@ -569,10 +604,17 @@ double filterResponse(unsigned input, unsigned output, double frequency) {
     DownsampleFilter filter;
     filter.configure(input, output);
     double sum = 0;
-    for (unsigned i = 0; i < 10000; ++i) {
-        const auto wave = static_cast<float>(std::sin(2 * std::numbers::pi * frequency * i / input));
-        const float value = filter.process({wave, wave}).left;
-        if (i >= 1000) sum += value * value;
+    std::array<StereoFrame, blockSize> samples;
+    for (unsigned i = 0; i < 10000; i += 127) {
+        auto count = std::min(127u, 10000 - i);
+        for (unsigned j = 0; j < count; ++j) {
+            auto wave = static_cast<float>(std::sin(2 * std::numbers::pi * frequency * (i + j) / input));
+            samples[j] = {wave, wave};
+        }
+        filter.process(samples.data(), count);
+        for (unsigned j = 0; j < count; ++j) {
+            if (i + j >= 1000) sum += samples[j].left * samples[j].left;
+        }
     }
     return 20 * std::log10(std::sqrt(2 * sum / 9000));
 }
@@ -699,12 +741,11 @@ double callbackAge(const IO &io) {
     NSMutableArray *endpoints = [NSMutableArray array];
     for (auto object : objectList(systemObject, kAudioHardwarePropertyDevices)) {
         unsigned channels = channelCount(object, scope);
+        if (!channels || property<UInt32>(object, kAudioDevicePropertyIsHidden)) continue;
         NSString *uid = stringProperty(object, kAudioDevicePropertyDeviceUID);
         NSString *name = stringProperty(object, kAudioObjectPropertyName);
-        if (!channels || !uid.length || property<UInt32>(object, kAudioDevicePropertyIsHidden) ||
-            (property<UInt32>(object, kAudioDevicePropertyTransportType) == kAudioDeviceTransportTypeAggregate &&
-             [name isEqual:@"Patch Ribbon Capture"])) continue;
         auto transport = property<UInt32>(object, kAudioDevicePropertyTransportType);
+        if (!uid.length || (transport == kAudioDeviceTransportTypeAggregate && [name isEqual:@"Patch Ribbon Capture"])) continue;
         [endpoints addObject:@{
             @"id": uid, @"name": name,
             @"channels": @(channels), @"sampleRate": @(nominalRate(object)),
@@ -722,15 +763,15 @@ double callbackAge(const IO &io) {
     for (auto object : objectList(systemObject, kAudioHardwarePropertyProcessObjectList)) {
         pid_t pid = property<pid_t>(object, kAudioProcessPropertyPID);
         if (pid <= 0 || pid == getpid()) continue;
-        NSString *identity = identityForProcess(object, pid);
-        if (!identity.length) continue;
         BOOL active = property<UInt32>(object, kAudioProcessPropertyIsRunningOutput) != 0;
-        auto devices = objectList(object, kAudioProcessPropertyDevices, kAudioObjectPropertyScopeOutput);
-        auto device = devices.empty() ? kAudioObjectUnknown : devices.front();
-        NSString *outputName = device == kAudioObjectUnknown ? @"Output unknown" : stringProperty(device, kAudioObjectPropertyName);
         NSRunningApplication *app = [NSRunningApplication runningApplicationWithProcessIdentifier:pid];
         if (!active && (!app || app.activationPolicy != NSApplicationActivationPolicyRegular)) continue;
         NSString *path = enclosingApplication(pid);
+        NSString *identity = identityForProcess(object, pid, path);
+        if (!identity.length) continue;
+        auto devices = objectList(object, kAudioProcessPropertyDevices, kAudioObjectPropertyScopeOutput);
+        auto device = devices.empty() ? kAudioObjectUnknown : devices.front();
+        NSString *outputName = device == kAudioObjectUnknown ? @"Output unknown" : stringProperty(device, kAudioObjectPropertyName);
         if (!path.length) path = app.bundleURL.path ?: @"";
         NSString *name = [path.lastPathComponent stringByDeletingPathExtension];
         if (!name.length) name = app.localizedName;
@@ -840,14 +881,19 @@ double callbackAge(const IO &io) {
 }
 
 - (void)rebuildWithRoutes:(NSArray<NSDictionary *> *)routes {
+    [self rebuildWithRoutes:routes inputs:[self endpointsForInput:YES] outputs:[self endpointsForInput:NO]];
+}
+
+- (void)rebuildWithRoutes:(NSArray<NSDictionary *> *)routes inputs:(NSArray *)inputDevices outputs:(NSArray *)outputDevices {
     Nodes sources, outputs, outputNodes;
     Bindings bindings;
     std::unordered_map<IO *, FeedList> lists;
     NSMutableDictionary *statuses = [NSMutableDictionary dictionary];
     NSMutableDictionary *inputs = [NSMutableDictionary dictionary], *destinations = [NSMutableDictionary dictionary];
-    NSMutableDictionary *processLists = [NSMutableDictionary dictionary];
-    for (NSDictionary *d in [self endpointsForInput:YES]) inputs[d[@"id"]] = d;
-    for (NSDictionary *d in [self endpointsForInput:NO]) destinations[d[@"id"]] = d;
+    NSDictionary *processLists = nil;
+    NSArray *systemProcesses = nil;
+    for (NSDictionary *d in inputDevices) inputs[d[@"id"]] = d;
+    for (NSDictionary *d in outputDevices) destinations[d[@"id"]] = d;
 
     for (NSDictionary *route in routes) {
         NSString *identifier = route[@"id"], *destID = route[@"destEndpointId"];
@@ -878,10 +924,15 @@ double callbackAge(const IO &io) {
             }
             key = [@"input:" stringByAppendingString:deviceKey(input, kAudioDevicePropertyScopeInput)];
         } else {
-            processes = processLists[key];
-            if (!processes) {
-                processes = tapProcesses(route, system);
-                processLists[key] = processes;
+            if (system) {
+                if (!systemProcesses) {
+                    auto own = ownProcessObject();
+                    systemProcesses = own == kAudioObjectUnknown ? @[] : @[@(own)];
+                }
+                processes = systemProcesses;
+            } else {
+                if (!processLists) processLists = tapProcessIndex();
+                processes = processLists[key];
             }
             if (!processes.count) {
                 statuses[identifier] = system
@@ -1037,6 +1088,9 @@ double callbackAge(const IO &io) {
     }
     return status;
 }
+
+- (BOOL)hasMeterSources { return !_bindings.empty() || !_outputNodes.empty(); }
+- (BOOL)hasPendingDrains { return !_drainingCaptureOutputs.empty(); }
 
 - (NSDictionary *)meters {
     NSMutableDictionary *routes = [NSMutableDictionary dictionary], *dests = [NSMutableDictionary dictionary];

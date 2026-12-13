@@ -206,6 +206,7 @@ NSArray<NSDictionary *> *safeRoutes(NSArray<NSDictionary *> *routes, NSArray<NSD
 }
 
 - (BOOL)isSafeMuted { return _safeMuted; }
+- (BOOL)hasRoutes { return _routes.count > 0; }
 
 - (void)rebuildGraph {
     [_graph rebuildWithRoutes:_effectiveRoutes];
@@ -219,7 +220,7 @@ NSArray<NSDictionary *> *safeRoutes(NSArray<NSDictionary *> *routes, NSArray<NSD
     _inputs = inputs;
     _outputs = outputs;
     _effectiveRoutes = safeRoutes(_routes, _effectiveRoutes, _inputs, _outputs);
-    [self rebuildGraph];
+    [_graph rebuildWithRoutes:_effectiveRoutes inputs:inputs outputs:outputs];
     if (_dirty && NSProcessInfo.processInfo.systemUptime - _lastEdit >= 0.4) [self flush];
 }
 

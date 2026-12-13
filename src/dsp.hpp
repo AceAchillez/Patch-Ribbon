@@ -6,13 +6,21 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <numbers>
+#if defined(__aarch64__)
+#include <arm_neon.h>
+#elif defined(_M_X64) || defined(__SSE2__)
+#include <emmintrin.h>
+#endif
 
 namespace patch_ribbon {
 
+// Keep default initialization trivial for write-before-read callback scratch.
+// Use StereoFrame{} when a silent sample is required.
 struct StereoFrame {
-    float left = 0.0f;
-    float right = 0.0f;
+    float left;
+    float right;
 };
 
 constexpr std::size_t kRingCapacity = 8192; // power of two (~170 ms at 48 kHz)
@@ -44,19 +52,16 @@ public:
         if (toWrite < count) {
             overruns.fetch_add(1, std::memory_order_relaxed);
         }
-        std::size_t pos = w;
+        const auto pos = w & kRingMask;
+        const auto first = std::min(toWrite, kRingCapacity - pos);
         if (frames) {
-            for (std::size_t i = 0; i < toWrite; ++i) {
-                buffer[pos & kRingMask] = frames[i];
-                ++pos;
-            }
+            std::copy_n(frames, first, buffer.data() + pos);
+            std::copy_n(frames + first, toWrite - first, buffer.data());
         } else {
-            for (std::size_t i = 0; i < toWrite; ++i) {
-                buffer[pos & kRingMask] = StereoFrame{0.0f, 0.0f};
-                ++pos;
-            }
+            std::fill_n(buffer.data() + pos, first, StereoFrame{});
+            std::fill_n(buffer.data(), toWrite - first, StereoFrame{});
         }
-        writePos.store(pos, std::memory_order_release);
+        writePos.store(w + toWrite, std::memory_order_release);
         return toWrite;
     }
 
@@ -92,6 +97,23 @@ public:
     }
 
 private:
+    friend class AdaptiveResampler;
+
+    // Copy without releasing the lookahead frame. Only the consumer advances
+    // the cursor, after it knows exactly how much fractional stepping used.
+    std::size_t peek(StereoFrame* dest, std::size_t count) const {
+        const auto pos = readPos.load(std::memory_order_relaxed) & kRingMask;
+        count = std::min(count, available());
+        const auto first = std::min(count, kRingCapacity - pos);
+        std::copy_n(buffer.data() + pos, first, dest);
+        std::copy_n(buffer.data(), count - first, dest + first);
+        return count;
+    }
+
+    void consume(std::size_t count) {
+        readPos.store(readPos.load(std::memory_order_relaxed) + count, std::memory_order_release);
+    }
+
     alignas(64) std::array<StereoFrame, kRingCapacity> buffer{};
     alignas(64) std::atomic<std::size_t> writePos{0};
     alignas(64) std::atomic<std::size_t> readPos{0};
@@ -126,7 +148,6 @@ public:
         starved = false;
         lastObservedWritePos = 0;
         staleBlocks = 0;
-        history = {};
         historyFilled = false;
     }
 
@@ -137,6 +158,8 @@ public:
         double currentTrimPpm = 0.0;
     };
 
+    // A null destination drains a fully muted route. Keep the same drift
+    // controller, fractional cursor and filter tail for click-free unmute.
     PullResult pull(StereoRing& ring, StereoFrame* out, std::size_t outFrames,
         std::atomic<unsigned>& underruns, std::atomic<unsigned>& hardResets) {
         PullResult res{};
@@ -163,7 +186,7 @@ public:
 
         if (!primed) {
             if (avail < std::max(targetFill, minNeeded)) {
-                std::fill(out, out + outFrames, StereoFrame{});
+                if (out) std::fill_n(out, outFrames, StereoFrame{});
                 starved = (avail == 0 && staleBlocks >= 3);
                 res.hasAudio = false;
                 res.isStarved = starved;
@@ -177,7 +200,7 @@ public:
         }
 
         if (avail < minNeeded) {
-            std::fill(out, out + outFrames, StereoFrame{});
+            if (out) std::fill_n(out, outFrames, StereoFrame{});
             primed = false;
             if (staleBlocks >= 2) {
                 starved = true;
@@ -206,35 +229,40 @@ public:
 
         if (!historyFilled) primeHistory(ring);
 
-        const auto& tbl = sincTable();
-        for (std::size_t i = 0; i < outFrames; ++i) {
-            const double pScaled = phase * static_cast<double>(kPhases);
-            const int p0 = std::clamp(static_cast<int>(pScaled), 0, kPhases - 1);
-            const int p1 = p0 + 1;
-            const float frac = static_cast<float>(pScaled - static_cast<double>(p0));
-            const auto& k0 = tbl[static_cast<std::size_t>(p0)];
-            const auto& k1 = tbl[static_cast<std::size_t>(p1)];
-
-            float sumL = 0.0f;
-            float sumR = 0.0f;
-            for (int t = 0; t < kTaps; ++t) {
-                const float w = k0[static_cast<std::size_t>(t)] +
-                    frac * (k1[static_cast<std::size_t>(t)] - k0[static_cast<std::size_t>(t)]);
-                sumL += history[static_cast<std::size_t>(t)].left * w;
-                sumR += history[static_cast<std::size_t>(t)].right * w;
-            }
-            out[i] = {sumL, sumR};
-
-            phase += step;
-            while (phase >= 1.0) {
-                phase -= 1.0;
-                StereoFrame next{};
-                if (!ring.popOne(next)) next = history[kTaps - 1];
-                for (int t = 0; t < kTaps - 1; ++t) {
-                    history[static_cast<std::size_t>(t)] = history[static_cast<std::size_t>(t + 1)];
+        // Contiguous sliding windows replace a 15-frame shift and two atomic
+        // cursor operations per input sample. Only the filter tail persists between pulls.
+        if (step > kChunk - 2) {
+            // Even a single output would exceed the scratch window.
+            // Such a rate pair cannot occur on supported audio devices.
+            if (out) std::fill_n(out, outFrames, StereoFrame{});
+            return res;
+        }
+        // Stack storage is reused across routes on this render thread.
+        std::array<StereoFrame, kTaps + kChunk> window;
+        std::copy_n(history.data(), kTaps, window.data());
+        for (std::size_t offset = 0; offset < outFrames;) {
+            const auto count = std::min(outFrames - offset,
+                std::max<std::size_t>(1, static_cast<std::size_t>((kChunk - 2) / step)));
+            const auto needed = static_cast<std::size_t>(phase + step * count) + 1;
+            const auto copied = ring.peek(window.data() + kTaps, needed);
+            std::fill_n(window.data() + kTaps + copied, needed - copied, window[kTaps + copied - 1]);
+            static constexpr std::array<StereoFrame, kChunk + kTaps> zeros{};
+            std::size_t used = 0;
+            if (!out || std::memcmp(window.data(), zeros.data(), (kTaps + copied) * sizeof(StereoFrame)) == 0) {
+                if (out) std::fill_n(out + offset, count, StereoFrame{});
+                for (std::size_t i = 0; i < count; ++i) {
+                    phase += step;
+                    while (phase >= 1.0) { phase -= 1.0; ++used; }
                 }
-                history[kTaps - 1] = next;
+            } else {
+                used = filter(window.data(), out + offset, count, step);
             }
+            ring.consume(std::min(used, copied));
+            offset += count;
+            if (offset == outFrames)
+                std::copy_n(window.data() + used, kTaps, history.data());
+            else
+                std::memmove(window.data(), window.data() + used, kTaps * sizeof(StereoFrame));
         }
 
         res.hasAudio = true;
@@ -247,6 +275,69 @@ public:
     std::size_t targetFillFrames() const { return targetFill; }
 
 private:
+    std::size_t filter(const StereoFrame* window, StereoFrame* out, std::size_t count, double step) {
+        const auto& tbl = sincTable();
+        std::size_t used = 0;
+        for (std::size_t i = 0; i < count; ++i) {
+            const double pScaled = phase * static_cast<double>(kPhases);
+            const int p0 = std::clamp(static_cast<int>(pScaled), 0, kPhases - 1);
+            const int p1 = p0 + 1;
+            const float frac = static_cast<float>(pScaled - static_cast<double>(p0));
+            const auto& k0 = tbl[static_cast<std::size_t>(p0)];
+            const auto& k1 = tbl[static_cast<std::size_t>(p1)];
+
+            const auto* samples = window + used;
+#if defined(__aarch64__)
+            float32x4_t left = vdupq_n_f32(0), right = vdupq_n_f32(0);
+            for (int t = 0; t < kTaps; t += 4) {
+                const auto a = vld1q_f32(k0.data() + t);
+                const auto b = vld1q_f32(k1.data() + t);
+                const auto w = vfmaq_n_f32(a, vsubq_f32(b, a), frac);
+                float block[8];
+                std::memcpy(block, samples + t, sizeof(block));
+                const auto lr = vld2q_f32(block);
+                left = vfmaq_f32(left, lr.val[0], w);
+                right = vfmaq_f32(right, lr.val[1], w);
+            }
+            out[i] = {vaddvq_f32(left), vaddvq_f32(right)};
+#elif defined(_M_X64) || defined(__SSE2__)
+            __m128 lo = _mm_setzero_ps(), hi = _mm_setzero_ps();
+            const auto f = _mm_set1_ps(frac);
+            for (int t = 0; t < kTaps; t += 4) {
+                const auto a = _mm_loadu_ps(k0.data() + t);
+                const auto b = _mm_loadu_ps(k1.data() + t);
+                const auto w = _mm_add_ps(a, _mm_mul_ps(f, _mm_sub_ps(b, a)));
+                __m128 x, y;
+                std::memcpy(&x, samples + t, sizeof(x));
+                std::memcpy(&y, samples + t + 2, sizeof(y));
+                lo = _mm_add_ps(lo, _mm_mul_ps(x, _mm_unpacklo_ps(w, w)));
+                hi = _mm_add_ps(hi, _mm_mul_ps(y, _mm_unpackhi_ps(w, w)));
+            }
+            const auto lr = _mm_add_ps(lo, hi);
+            const auto sum = _mm_add_ps(lr, _mm_movehl_ps(lr, lr));
+            std::memcpy(out + i, &sum, sizeof(StereoFrame));
+#else
+            float sumL = 0.0f;
+            float sumR = 0.0f;
+            for (int t = 0; t < kTaps; ++t) {
+                const float w = k0[static_cast<std::size_t>(t)] +
+                    frac * (k1[static_cast<std::size_t>(t)] - k0[static_cast<std::size_t>(t)]);
+                sumL += samples[t].left * w;
+                sumR += samples[t].right * w;
+            }
+            out[i] = {sumL, sumR};
+#endif
+
+            phase += step;
+            while (phase >= 1.0) {
+                phase -= 1.0;
+                ++used;
+            }
+        }
+
+        return used;
+    }
+
     using Table = std::array<std::array<float, kTaps>, kPhases + 1>;
 
     static const Table& sincTable() {
@@ -305,6 +396,7 @@ private:
     bool starved = false;
     std::size_t lastObservedWritePos = 0;
     unsigned staleBlocks = 0;
+    static constexpr std::size_t kChunk = 1024;
     std::array<StereoFrame, kTaps> history{};
     bool historyFilled = false;
 };

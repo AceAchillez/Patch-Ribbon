@@ -4,14 +4,25 @@ root="$(cd "$(dirname "$0")/.." && pwd)"
 output="${1:-$root/build/macos}"
 mkdir -p "$output"
 output="$(cd "$output" && pwd)"
-app="$output/Patch Ribbon.app"
+icons="$(mktemp -d "$output/.native-build.XXXXXX")"
+app="$icons/Patch Ribbon.app"
 resources="$app/Contents/Resources"
-icons="$(mktemp -d)"
 trap 'rm -rf "$icons"' EXIT
-mkdir -p "$app/Contents/MacOS" "$resources/ui" "$icons/PatchRibbon.iconset"
+qt="${QT_ROOT:-$HOME/Qt/6.11.3/macos}"
+if [[ ! -x "$qt/libexec/rcc" || ! -x "$qt/bin/macdeployqt" ]]; then
+    echo "Set QT_ROOT to a Qt 6 macOS SDK with Qt Widgets and Qt SVG." >&2
+    exit 1
+fi
+# The 6.8.3 Cocoa plugin crashed while releasing accessibility elements on exit.
+version="$("$qt/bin/qmake" -query QT_VERSION)"
+IFS=. read -r major minor patch <<< "$version"
+if (( major != 6 || minor < 11 || (minor == 11 && patch < 3) )); then
+    echo "Use Qt 6.11.3 or later in the Qt 6 series for macOS (found $version)." >&2
+    exit 1
+fi
+mkdir -p "$app/Contents/MacOS" "$resources" "$icons/PatchRibbon.iconset"
 
-npm --prefix "$root/ui" run build
-ditto "$root/ui/dist" "$resources/ui"
+"$qt/libexec/rcc" "$root/native/resources.qrc" -o "$icons/resources.cpp"
 cp "$root/macos/Info.plist" "$app/Contents/Info.plist"
 for size in 16 32 128 256 512; do
     sips -z "$size" "$size" "$root/assets/patch-ribbon-icon-512.png" \
@@ -21,14 +32,34 @@ for size in 16 32 128 256 512; do
 done
 iconutil -c icns "$icons/PatchRibbon.iconset" -o "$resources/PatchRibbon.icns"
 
-xcrun clang++ -std=c++20 -O2 -fobjc-arc -mmacosx-version-min=14.2 -Wall -Wextra \
+common=(-std=c++20 -O2 -mmacosx-version-min=14.2 -Wall -Wextra -DQT_NO_KEYWORDS -I"$root/native"
+    -F"$qt/lib" -framework QtCore -framework QtGui -framework QtWidgets -framework QtSvg
+    "$root"/native/*.cpp "$icons/resources.cpp")
+xcrun clang++ "${common[@]}" -fobjc-arc -Wl,-rpath,@executable_path/../Frameworks \
     -I"$root/src" "$root/macos/main.mm" "$root/macos/RouteState.mm" "$root/macos/AudioGraph.mm" \
-    -framework AppKit -framework CoreAudio -framework AudioToolbox -framework AVFoundation -framework WebKit -framework Carbon -o "$app/Contents/MacOS/PatchRibbon"
+    -framework AppKit -framework CoreAudio -framework AudioToolbox -framework AVFoundation -framework Carbon -o "$app/Contents/MacOS/PatchRibbon"
 identity="${PATCH_RIBBON_SIGN_IDENTITY:--}"
 if [ "$identity" = - ]; then
+    "$qt/bin/macdeployqt" "$app" -always-overwrite -codesign=-
     codesign --force --sign - "$app"
 else
+    "$qt/bin/macdeployqt" "$app" -always-overwrite -sign-for-notarization="$identity"
     codesign --force --options runtime --entitlements "$root/macos/AudioInput.entitlements" --sign "$identity" "$app"
 fi
-codesign --verify --strict "$app"
+codesign --verify --deep --strict "$app"
+if [[ "${PATCH_RIBBON_TEST_UI:-0}" == 1 ]]; then
+    mkdir -p "$output/tests"
+    xcrun clang++ "${common[@]}" -Wl,-rpath,"$qt/lib" "$root/tests/native.cpp" -o "$output/tests/native-test"
+    QT_QPA_PLATFORM=offscreen QT_PLUGIN_PATH="$qt/plugins" "$output/tests/native-test" "$output/tests"
+fi
+target="$output/Patch Ribbon.app"
+if [[ -e "$target" ]]; then
+    [[ -f "$target/Contents/MacOS/PatchRibbon" ]] || { echo "Unexpected bundle at $target" >&2; exit 1; }
+    mv "$target" "$icons/previous.app"
+fi
+if ! mv "$app" "$target"; then
+    [[ ! -e "$icons/previous.app" ]] || mv "$icons/previous.app" "$target"
+    exit 1
+fi
+app="$target"
 printf '%s\n' "$app"
