@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.24)
 cmake_policy(SET CMP0091 NEW)
-project(PatchRibbon VERSION 0.3.0 LANGUAGES CXX)
+project(PatchRibbon VERSION 0.4.0 LANGUAGES CXX)
 
 if(NOT WIN32)
   message(FATAL_ERROR "This milestone builds the Windows WASAPI adapter.")

@@ -1,6 +1,6 @@
 ; Patch Ribbon Windows 11 x64 Installer (Inno Setup 6)
 #define MyAppName "Patch Ribbon"
-#define MyAppVersion "0.3.0"
+#define MyAppVersion "0.4.0"
 #define MyAppPublisher "Patch Ribbon"
 #define MyAppURL "https://github.com/AceAchillez/Patch-Ribbon"
 #define MyAppExeName "PatchRibbon.exe"
@@ -57,6 +57,8 @@ Source: "{#BuildDir}\msvcp140*.dll"; DestDir: "{app}\cli"; Flags: ignoreversion
 Source: "{#BuildDir}\concrt140.dll"; DestDir: "{app}\cli"; Flags: ignoreversion
 Source: "{#BuildDir}\vcruntime140*.dll"; DestDir: "{app}\cli"; Flags: ignoreversion
 Source: "..\Patch-Ribbon-User-Manual.pdf"; DestDir: "{app}"; Flags: ignoreversion
+
+Source: "..\licenses\*.txt"; DestDir: "{app}\licenses"; Flags: ignoreversion
 
 [Icons]
 Name: "{autoprograms}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"

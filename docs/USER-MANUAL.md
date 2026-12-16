@@ -16,9 +16,9 @@ Go to the [**Latest GitHub Release**](https://github.com/AceAchillez/Patch-Ribbo
 
 | Your Computer | File to Download | Why Pick This One |
 |---|---|---|
-| **Windows 11 PC** *(Recommended)* | [**`PatchRibbon-0.3.0-Windows-11-Installer.exe`**](https://github.com/AceAchillez/Patch-Ribbon/releases/latest/download/PatchRibbon-0.3.0-Windows-11-Installer.exe) | One-click setup. No admin rights required, zero VC++ Redistributables needed, creates **Desktop** & **Start Menu** shortcuts, bundles the PDF manual, and includes a clean uninstaller. |
-| **Mac (Apple Silicon M1/M2/M3/M4)** *(Recommended)* | [**`PatchRibbon-0.3.0-macOS-Apple-Silicon.dmg`**](https://github.com/AceAchillez/Patch-Ribbon/releases/latest/download/PatchRibbon-0.3.0-macOS-Apple-Silicon.dmg) | Requires **macOS 14.2 Sonoma or newer**. Apple Developer ID signed & **Notarized** — drag `Patch Ribbon.app` straight into `Applications`. |
-| **Windows 11 PC** *(No-Install / USB)* | [**`PatchRibbon-0.3.0-Windows-11-Portable.zip`**](https://github.com/AceAchillez/Patch-Ribbon/releases/latest/download/PatchRibbon-0.3.0-Windows-11-Portable.zip) | Extract the folder anywhere and open `PatchRibbon.exe`. Keep the `ui` folder alongside `PatchRibbon.exe`. |
+| **Windows 11 PC** *(Recommended)* | [**`PatchRibbon-0.4.0-Windows-11-Installer.exe`**](https://github.com/AceAchillez/Patch-Ribbon/releases/download/v0.4.0/PatchRibbon-0.4.0-Windows-11-Installer.exe) | One-click setup. No admin rights required, zero VC++ Redistributables needed, creates **Desktop** & **Start Menu** shortcuts, bundles the PDF manual, and includes a clean uninstaller. |
+| **Mac (Apple Silicon)** *(Recommended)* | [**`PatchRibbon-0.4.0-macOS-Apple-Silicon.dmg`**](https://github.com/AceAchillez/Patch-Ribbon/releases/download/v0.4.0/PatchRibbon-0.4.0-macOS-Apple-Silicon.dmg) | Requires **macOS 14.2 Sonoma or newer**. Apple Developer ID signed & **Notarized** — drag `Patch Ribbon.app` straight into `Applications`. |
+| **Windows 11 PC** *(No-Install / USB)* | [**`PatchRibbon-0.4.0-Windows-11-Portable.zip`**](https://github.com/AceAchillez/Patch-Ribbon/releases/download/v0.4.0/PatchRibbon-0.4.0-Windows-11-Portable.zip) | Extract the folder anywhere and open `PatchRibbon.exe`. Keep the extracted files and folders together. |
 
 > [!WARNING]
 > **Don't click the green `<> Code → Download ZIP` button** at the top of GitHub (or `Source code (zip)` at the bottom of Releases) unless you want to compile C++ source code yourself. Those archives do **not** contain the `.exe` or `.app` program!
@@ -38,13 +38,13 @@ Go to the [**Latest GitHub Release**](https://github.com/AceAchillez/Patch-Ribbo
 </p>
 
 ### Installing on Windows 11
-1. Download and run **`PatchRibbon-0.3.0-Windows-11-Installer.exe`**.
-2. If blue **Windows Defender SmartScreen** says *"Windows protected your PC"*, click **`More info`** and then click **`Run anyway`** *(this appears once because Patch Ribbon is free software distributed without a commercial corporate EV certificate)*.
+1. Download and run **`PatchRibbon-0.4.0-Windows-11-Installer.exe`**.
+2. **Windows SmartScreen** may warn about this unsigned installer. Confirm you downloaded it from this release and compare its SHA-256 hash with `SHA256SUMS.txt` before running it.
 3. Leave **Create a desktop shortcut** checked if you want an icon on your Desktop, click **Install**, and launch **Patch Ribbon**.
-4. *(Portable ZIP option)*: Right-click `PatchRibbon-0.3.0-Windows-11-Portable.zip` → **Extract All…** first (do not double-click from inside Windows Explorer's unextracted ZIP preview), then launch **`PatchRibbon.exe`**.
+4. *(Portable ZIP option)*: Right-click `PatchRibbon-0.4.0-Windows-11-Portable.zip` → **Extract All…** first (do not double-click from inside Windows Explorer's unextracted ZIP preview), then launch **`PatchRibbon.exe`**.
 
 ### Installing on macOS (Apple Silicon)
-1. Download and double-click **`PatchRibbon-0.3.0-macOS-Apple-Silicon.dmg`**.
+1. Download and double-click **`PatchRibbon-0.4.0-macOS-Apple-Silicon.dmg`**.
 2. Drag **`Patch Ribbon.app`** onto the **`Applications`** folder shortcut inside the DMG window, then eject the DMG. *(Dragging to `/Applications` ensures macOS remembers your audio permissions across restarts.)*
 3. Launch **Patch Ribbon** from **Applications** or Spotlight. Because the app is Apple Notarized, Gatekeeper opens it without warnings.
 4. The first time you route an app, macOS asks **"Allow Patch Ribbon to record system audio?"** — click **Allow** *(uses Core Audio Process Taps; no screen video is ever recorded)*. Hardware mic routes ask for standard **Microphone** access.

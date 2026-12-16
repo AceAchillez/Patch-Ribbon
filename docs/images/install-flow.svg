@@ -42,7 +42,7 @@
   <!-- Step 2 Mini -->
   <rect x="300" y="60" width="228" height="178" rx="10" fill="url(#winBlue)" stroke="#2B88D8" stroke-width="1.2"/>
   <text x="316" y="88" fill="#FFFFFF" font-size="13.5" font-weight="700">Windows protected your PC</text>
-  <text x="316" y="112" fill="#E6F2FD" font-size="10.5">App: PatchRibbon-0.3.0-...exe</text>
+  <text x="316" y="112" fill="#E6F2FD" font-size="10.5">App: PatchRibbon-0.4.0-...exe</text>
   <text x="316" y="128" fill="#E6F2FD" font-size="10.5">Publisher: Unknown publisher</text>
   <!-- Run anyway button highlighted -->
   <rect x="316" y="196" width="98" height="30" rx="5" fill="#85CED1" stroke="#FFFFFF" stroke-width="1.5"/>
@@ -69,7 +69,7 @@
   <circle cx="608" cy="75" r="4.5" fill="#FF5F56"/>
   <circle cx="622" cy="75" r="4.5" fill="#FFBD2E"/>
   <circle cx="636" cy="75" r="4.5" fill="#27C93F"/>
-  <text x="713" y="79" fill="#ACA79E" font-size="10.5" font-weight="600" text-anchor="middle">Patch Ribbon 0.3.0</text>
+  <text x="713" y="79" fill="#ACA79E" font-size="10.5" font-weight="600" text-anchor="middle">Patch Ribbon 0.4.0</text>
   <line x1="592" y1="89" x2="834" y2="89" stroke="#383530"/>
 
   <!-- App Icon -->

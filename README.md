@@ -10,9 +10,9 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/AceAchillez/Patch-Ribbon/releases/latest/download/PatchRibbon-0.3.0-Windows-11-Installer.exe"><strong>⬇ Download for Windows 11 (.exe)</strong></a>
+  <a href="https://github.com/AceAchillez/Patch-Ribbon/releases/download/v0.4.0/PatchRibbon-0.4.0-Windows-11-Installer.exe"><strong>⬇ Download for Windows 11 (.exe)</strong></a>
   &nbsp;·&nbsp;
-  <a href="https://github.com/AceAchillez/Patch-Ribbon/releases/latest/download/PatchRibbon-0.3.0-macOS-Apple-Silicon.dmg"><strong>⬇ Download for macOS (.dmg)</strong></a>
+  <a href="https://github.com/AceAchillez/Patch-Ribbon/releases/download/v0.4.0/PatchRibbon-0.4.0-macOS-Apple-Silicon.dmg"><strong>⬇ Download for macOS (.dmg)</strong></a>
   &nbsp;·&nbsp;
   <a href="https://github.com/AceAchillez/Patch-Ribbon/releases/latest/download/Patch-Ribbon-User-Manual.pdf"><strong>📖 5-Page User Manual (PDF)</strong></a>
   &nbsp;·&nbsp;
@@ -27,10 +27,10 @@ Pick **one** download below for your computer:
 
 | Platform | Direct Download | Details |
 |---|---|---|
-| **Windows 11** *(Recommended)* | [**PatchRibbon-0.3.0-Windows-11-Installer.exe**](https://github.com/AceAchillez/Patch-Ribbon/releases/latest/download/PatchRibbon-0.3.0-Windows-11-Installer.exe) | One-click setup for 64-bit Windows 11. No admin password or VC++ Redistributable needed. Adds **Desktop** & **Start Menu** shortcuts, includes the PDF manual, and uninstalls cleanly. |
-| **macOS 14.2+** *(Apple Silicon)* | [**PatchRibbon-0.3.0-macOS-Apple-Silicon.dmg**](https://github.com/AceAchillez/Patch-Ribbon/releases/latest/download/PatchRibbon-0.3.0-macOS-Apple-Silicon.dmg) | For **M1 / M2 / M3 / M4** Macs on macOS 14.2 Sonoma or newer. **Apple Notarized** — open the `.dmg` and drag **Patch Ribbon** to **Applications**. |
+| **Windows 11** *(Recommended)* | [**PatchRibbon-0.4.0-Windows-11-Installer.exe**](https://github.com/AceAchillez/Patch-Ribbon/releases/download/v0.4.0/PatchRibbon-0.4.0-Windows-11-Installer.exe) | One-click setup for 64-bit Windows 11. No admin password or VC++ Redistributable needed. Adds **Desktop** & **Start Menu** shortcuts, includes the PDF manual, and uninstalls cleanly. |
+| **macOS 14.2+** *(Apple Silicon)* | [**PatchRibbon-0.4.0-macOS-Apple-Silicon.dmg**](https://github.com/AceAchillez/Patch-Ribbon/releases/download/v0.4.0/PatchRibbon-0.4.0-macOS-Apple-Silicon.dmg) | For **Apple Silicon** Macs on macOS 14.2 Sonoma or newer. **Apple Notarized** — open the `.dmg` and drag **Patch Ribbon** to **Applications**. |
 | **User Manual (PDF)** *(5 Pages)* | [**Patch-Ribbon-User-Manual.pdf**](https://github.com/AceAchillez/Patch-Ribbon/releases/latest/download/Patch-Ribbon-User-Manual.pdf) | Illustrated guide covering installation, how Patch Ribbon works, OBS/Discord virtual cables, XLR mic mono-channel fixing, and shortcuts. *(Also viewable inline at [`docs/USER-MANUAL.md`](docs/USER-MANUAL.md).)* |
-| **Windows 11 Portable** *(Optional)* | [**PatchRibbon-0.3.0-Windows-11-Portable.zip**](https://github.com/AceAchillez/Patch-Ribbon/releases/latest/download/PatchRibbon-0.3.0-Windows-11-Portable.zip) | No-install archive. Right-click → **Extract All…** and run **`PatchRibbon.exe`** (keep the `ui` folder next to it). |
+| **Windows 11 Portable** *(Optional)* | [**PatchRibbon-0.4.0-Windows-11-Portable.zip**](https://github.com/AceAchillez/Patch-Ribbon/releases/download/v0.4.0/PatchRibbon-0.4.0-Windows-11-Portable.zip) | No-install archive. Right-click → **Extract All…** and run **`PatchRibbon.exe`** (keep all extracted files and folders together). |
 
 > [!IMPORTANT]
 > **New to GitHub?** Do **not** click the green **`<> Code → Download ZIP`** button at the top of this page — that only downloads uncompiled C++ source code for developers (there is no `.exe` or `.app` inside it). Always use the direct links in the table above!
@@ -41,7 +41,7 @@ Pick **one** download below for your computer:
   <img src="docs/images/install-flow.svg" alt="Visual Installation Guide: Windows 11 SmartScreen and macOS Drag to Applications" width="100%" />
 </p>
 
-- **Windows 11 SmartScreen:** Because Patch Ribbon is 100% free software without a commercial corporate EV certificate, Windows Defender SmartScreen may show *"Windows protected your PC"* on first run. Click **`More info`** → **`Run anyway`** once; future launches open normally.
+- **Windows SmartScreen** may warn about this unsigned installer. Confirm you downloaded it from this release and compare its SHA-256 hash with `SHA256SUMS.txt` before running it.
 - **macOS Audio Permission:** Drag **`Patch Ribbon.app`** into **`Applications`** before opening. When you create your first app route, click **`Allow`** on macOS's *System Audio Recording* prompt (uses Core Audio Process Taps; no screen video is captured).
 - **Safe Mute Protection:** Saved workspaces, microphones, and System Audio routes start with **`SAFE MUTED`** lit in amber so speakers never blast unexpectedly on startup. Check your input meters, then click **`SAFE MUTED`** in the top-right corner (or press `Ctrl+Alt+Shift+M` on Windows / `Control+Option+Shift+M` on macOS) to unmute.
 - **Sending Audio into Discord, OBS, or Zoom:** Routing directly to headphones, speakers, DACs, or audio interfaces works out of the box. To send routed audio *into another application* as a virtual mic, install free [**VB-CABLE**](https://vb-audio.com/Cable/) (Windows) or [**BlackHole 2ch**](https://existential.audio/blackhole/) (macOS).
@@ -88,7 +88,7 @@ Switch live at any time (`Ctrl+M`) between horizontal console strips (**Simple V
 
 ### Build and run on Windows 11 x64
 
-The source tree now uses a shared native C++ interface built with Qt Widgets. The desktop builds no longer load the legacy frontend in `ui/`. The downloads above still refer to the published release.
+The source tree now uses a shared native C++ interface built with Qt Widgets. The desktop builds no longer load the legacy frontend in `ui/`. The installer and portable ZIP include the Qt and Microsoft runtime libraries. See [Qt notices and source](licenses/Qt.txt).
 
 Install CMake 3.24+, Visual Studio 2022 Build Tools (C++ workload and Windows SDK), and Qt 6.8.3 for MSVC x64 with Qt SVG. Set the SDK path to match your installation. Node.js is only needed for the optional audio verification script.
 

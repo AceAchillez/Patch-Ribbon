@@ -1,0 +1,28 @@
+Patch Ribbon 0.4.0 - Qt notices
+
+Patch Ribbon dynamically links the open-source editions of Qt Core, GUI,
+Widgets and SVG and their platform plugins. The Windows distribution also
+includes Qt Network. The Mac distribution includes Qt DBus.
+Copyright The Qt Company Ltd. and other Qt contributors.
+
+Qt is provided under the GNU Lesser General Public License, version 3.
+The LGPLv3 and GPLv3 texts are included here. You may replace or relink
+the Qt libraries and reverse engineer for debugging your modifications.
+Modified Mac bundles may need to be signed again locally.
+
+Qt source code and build instructions for the unmodified libraries
+(choose qtbase and qtsvg for your platform)
+
+Windows x64, Qt 6.8.3
+https://download.qt.io/archive/qt/6.8/6.8.3/submodules/
+https://code.qt.io/cgit/qt/qtbase.git/tree/?h=v6.8.3
+https://code.qt.io/cgit/qt/qtsvg.git/tree/?h=v6.8.3
+
+macOS Apple Silicon, Qt 6.11.3
+https://download.qt.io/archive/qt/6.11/6.11.3/submodules/
+https://code.qt.io/cgit/qt/qtbase.git/tree/?h=v6.11.3
+https://code.qt.io/cgit/qt/qtsvg.git/tree/?h=v6.11.3
+
+https://doc.qt.io/qt-6/build-sources.html
+https://doc.qt.io/qt-6/licenses-used-in-qt.html
+https://github.com/AceAchillez/Patch-Ribbon/tree/v0.4.0
