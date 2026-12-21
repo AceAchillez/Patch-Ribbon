@@ -104,11 +104,12 @@ constexpr int64_t noHandOver = INT64_MIN;
 
 // Windows hands an app's audio to a capturing program late, and the stamps on those packets
 // count packets rather than tell the time, so the lag cannot be read at run time. Measured
-// with tests/latency.cpp (Windows 11, app playing to an HDMI output, 36 route starts): the
-// first frame of a packet arrives 22 to 33 ms after that sound counts as played on the
-// app's own output. Each capture stream sits somewhere in that span, on a 10 ms timer of
-// its own that slides about 1 ms a minute against the output, so this is the middle of the
-// span and the route's figure is good to about 5 ms either way.
+// with tests/latency.cpp (Windows 11, app playing to an HDMI output, about 45 route starts,
+// six of them with the released 0.5.2 build): the first frame of a packet arrives 21 to
+// 33 ms after that sound counts as played on the app's own output. Each capture stream sits
+// somewhere in that span, on a 10 ms timer of its own that slides about 1 ms a minute
+// against the output, so this is near the middle of the span and the route's figure is good
+// to about 5 ms either way.
 constexpr float appCaptureLagMs = 28.0f;
 
 struct AtomicMeter {
