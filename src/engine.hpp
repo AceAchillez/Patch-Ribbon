@@ -149,11 +149,23 @@ private:
         unsigned streamCount = 0;
     };
 
+    // A removed route's feed, kept published until its fade-out has played.
+    struct FadingFeed {
+        RouteConfig config;
+        std::shared_ptr<RouteFeed> feed;
+        ULONGLONG deadline = 0;
+    };
+
     void controlLoop();
     void rebuildGraphLocked(std::vector<std::shared_ptr<SourceNode>>& retireSrc,
         std::vector<std::shared_ptr<DestNode>>& retireDst);
+    void beginFadeLocked(const RouteConfig& publishedAs, const std::shared_ptr<RouteFeed>& feed);
+    void deferRetire(std::vector<std::shared_ptr<SourceNode>>& retireSrc,
+        std::vector<std::shared_ptr<DestNode>>& retireDst);
     void pushUndoLocked(std::string label);
     void markStateDirtyLocked();
+    Json buildStateDocLocked() const;
+    void saveStateIfDirty();
     void writeStateSnapshot(const Json& doc);
     void advanceIdFloorLocked(const std::vector<RouteConfig>& list);
     void notifyTopologyChanged();
@@ -164,9 +176,12 @@ private:
 
     EngineOptions options;
     mutable std::mutex mutex;
+    // Serializes state-file writers. Taken before `mutex`, never while holding it.
+    std::mutex saveMutex;
     Handle stopControlEvent;
     Handle wakeControlEvent;
     std::thread controlThread;
+    std::atomic<bool> controlAlive{false};
 
     std::atomic<bool> panicMute{false};
     std::atomic<bool> restoreOnLaunch{true};
@@ -194,6 +209,11 @@ private:
     std::unordered_map<std::string, std::shared_ptr<SourceNode>> sourceNodes;
     std::unordered_map<std::wstring, std::shared_ptr<DestNode>> destNodes;
     std::vector<SnapshotSlot> snapshots;
+
+    // Handed to the control thread so the caller never waits for a fade or a thread join
+    std::vector<FadingFeed> fadingFeeds;
+    std::vector<std::shared_ptr<SourceNode>> pendingRetireSrc;
+    std::vector<std::shared_ptr<DestNode>> pendingRetireDst;
 };
 
 } // namespace patch_ribbon

@@ -451,6 +451,18 @@ struct Feed {
 using FeedList = std::vector<std::shared_ptr<Feed>>;
 constexpr OSStatus pending = 1;
 constexpr OSStatus microphoneDenied = 2;
+constexpr double stallTimeout = 2.5;
+// Healthy opens take well under a second, a slow Bluetooth or USB device a few.
+// This only changes what the route reports. An open that returns late still goes
+// live, unless a retry has replaced it by then (see reopenDelay).
+constexpr double openTimeout = 5;
+constexpr unsigned maxBlockedOpens = 2;
+double reopenDelay(unsigned attempt) { return std::min(10.0 * (1u << std::min(attempt, 4u)), 120.0); }
+
+#ifdef PATCH_RIBBON_VERIFY
+std::atomic<int> liveNodes{0}, opensEntered{0}, opensHeld{0};
+dispatch_semaphore_t openGate = dispatch_semaphore_create(0);
+#endif
 
 const FeedList emptyFeeds;
 
@@ -472,6 +484,10 @@ struct IO {
     std::atomic<uint64_t> lastCallback{0};
     std::atomic<OSStatus> result{pending};
     NSTimeInterval requestedAt = NSProcessInfo.processInfo.systemUptime;
+    // Main thread only: when this open was last seen waiting for a permission answer,
+    // and how many stuck opens of the same device it follows.
+    NSTimeInterval promptSeenAt = 0;
+    unsigned attempt = 0;
     std::unique_ptr<FeedList> owned;
     std::vector<std::unique_ptr<FeedList>> retiredLists;
 
@@ -501,6 +517,7 @@ struct IO {
     std::atomic<unsigned> probeFrames{0}, clockGaps{0};
     double nextSampleTime = 0;
     bool seenSampleTime = false;
+    IO() { liveNodes.fetch_add(1); }
 #endif
 
     OSStatus start(AudioDeviceIOProc callback, UInt32 unusedScope) {
@@ -551,7 +568,12 @@ struct IO {
         return callbacks.load() == 0;
     }
 
-    ~IO() { close(); }
+    ~IO() {
+        close();
+#ifdef PATCH_RIBBON_VERIFY
+        liveNodes.fetch_sub(1);
+#endif
+    }
 };
 
 OSStatus capture(AudioObjectID, const AudioTimeStamp *, const AudioBufferList *in,
@@ -1032,6 +1054,7 @@ NSString *deviceKey(NSDictionary *endpoint, UInt32 scope) {
     return key;
 }
 
+// Includes time asleep. Stall checks also use _stallsCountFrom, which does not.
 double callbackAge(const IO &io) {
     const uint64_t last = io.lastCallback.load(std::memory_order_relaxed);
     if (!last) return NSProcessInfo.processInfo.systemUptime - io.requestedAt;
@@ -1042,6 +1065,23 @@ double callbackAge(const IO &io) {
     }();
     return static_cast<double>(mach_continuous_time() - last) * scale;
 }
+
+// macOS asks for the microphone when any device with inputs is opened, playback
+// included, and blocks the open until someone answers.
+bool awaitingMicrophonePrompt(NSDictionary *endpoint) {
+    return endpoint &&
+        [AVCaptureDevice authorizationStatusForMediaType:AVMediaTypeAudio] == AVAuthorizationStatusNotDetermined &&
+        !objectList([endpoint[@"object"] unsignedIntValue], kAudioDevicePropertyStreams, kAudioDevicePropertyScopeInput).empty();
+}
+
+bool openStuck(const IO &io) {
+    return io.result.load() == pending &&
+        (io.attempt || NSProcessInfo.processInfo.systemUptime - io.requestedAt > openTimeout);
+}
+
+// Waiting for a permission answer is not the device's fault, and the open needs a
+// moment to return after the answer. Its timeouts count from the answer.
+double openOverdue(const IO &io, NSTimeInterval now) { return now - std::max(io.requestedAt, io.promptSeenAt); }
 } // namespace
 
 @implementation PRAudioGraph {
@@ -1050,15 +1090,46 @@ double callbackAge(const IO &io) {
     Bindings _bindings;
     NSMutableDictionary<NSString *, NSDictionary *> *_statuses;
     std::vector<CaptureDrain> _drainingCaptureOutputs;
-    NSTimeInterval _captureBarrierUntil;
+    NSTimeInterval _captureBarrierUntil, _stallsCountFrom;
+    std::vector<std::pair<std::weak_ptr<IO>, AudioObjectID>> _opening;
+    NSArray<NSDictionary *> *_lastInputs, *_lastOutputs;
 }
 
 - (instancetype)init {
     if ((self = [super init])) {
         _safeMute = std::make_shared<std::atomic<bool>>(true);
         _statuses = [NSMutableDictionary dictionary];
+        NSNotificationCenter *power = NSWorkspace.sharedWorkspace.notificationCenter;
+        [power addObserver:self selector:@selector(willSleep) name:NSWorkspaceWillSleepNotification object:nil];
+        [power addObserver:self selector:@selector(didWake) name:NSWorkspaceDidWakeNotification object:nil];
     }
     return self;
+}
+
+// Core Audio stops devices before the Mac sleeps and during its brief background
+// wakes. Hold stall detection until the real wake, then give every stream a fresh
+// timeout to resume. The hold ends by itself after 60 awake seconds.
+- (void)willSleep { _stallsCountFrom = NSProcessInfo.processInfo.systemUptime + 60; }
+- (void)didWake { _stallsCountFrom = NSProcessInfo.processInfo.systemUptime; }
+
+// Device object numbers do not survive a Core Audio restart, so nothing
+// remembered about the old ones may be matched against the new ones.
+- (void)setSuspended:(BOOL)suspended {
+    _suspended = suspended;
+    if (!suspended) return;
+    _opening.clear();
+    _lastInputs = _lastOutputs = nil;
+}
+
+// Opens of this device that Core Audio has not returned from, whichever route,
+// retry or edit started them. Each one holds a thread until it returns.
+- (unsigned)blockedOpensOn:(AudioObjectID)device {
+    unsigned blocked = 0;
+    for (const auto &[open, object] : _opening) {
+        const auto io = open.lock();
+        blocked += object == device && io && io->result.load() == pending;
+    }
+    return blocked;
 }
 
 - (void)dealloc {
@@ -1072,13 +1143,26 @@ double callbackAge(const IO &io) {
     auto scope = input ? kAudioDevicePropertyScopeInput : kAudioDevicePropertyScopeOutput;
     auto defaultDevice = property<AudioObjectID>(systemObject, selector);
     NSMutableArray *endpoints = [NSMutableArray array];
+    std::erase_if(_opening, [](const auto &entry) {
+        auto io = entry.first.lock();
+        return !io || io->result.load() != pending;
+    });
     for (auto object : objectList(systemObject, kAudioHardwarePropertyDevices)) {
+        // Until a device open returns, asking for its channels or buffer size blocks this
+        // thread too. A permission prompt or a hung driver can hold an open for minutes.
+        auto transport = property<UInt32>(object, kAudioDevicePropertyTransportType);
+        if (transport == kAudioDeviceTransportTypeAggregate &&
+            [stringProperty(object, kAudioObjectPropertyName) isEqual:@"Patch Ribbon Capture"]) continue;
+        if (std::any_of(_opening.begin(), _opening.end(), [&](const auto &entry) { return entry.second == object; })) {
+            for (NSDictionary *known in input ? _lastInputs : _lastOutputs)
+                if ([known[@"object"] unsignedIntValue] == object) [endpoints addObject:known];
+            continue;
+        }
         unsigned channels = channelCount(object, scope);
         if (!channels || property<UInt32>(object, kAudioDevicePropertyIsHidden)) continue;
         NSString *uid = stringProperty(object, kAudioDevicePropertyDeviceUID);
         NSString *name = stringProperty(object, kAudioObjectPropertyName);
-        auto transport = property<UInt32>(object, kAudioDevicePropertyTransportType);
-        if (!uid.length || (transport == kAudioDeviceTransportTypeAggregate && [name isEqual:@"Patch Ribbon Capture"])) continue;
+        if (!uid.length) continue;
         unsigned rate = nominalRate(object);
         auto fmt = endpointFormatInfo(object, scope, rate);
         BOOL isPatchRibbonCable = [uid hasPrefix:@"com.patchribbon.cable."] ||
@@ -1098,6 +1182,8 @@ double callbackAge(const IO &io) {
             @"bufferFrames": @(property<UInt32>(object, kAudioDevicePropertyBufferFrameSize)),
         }];
     }
+    if (input) _lastInputs = endpoints;
+    else _lastOutputs = endpoints;
     return endpoints;
 }
 
@@ -1144,11 +1230,20 @@ double callbackAge(const IO &io) {
 - (void)beginIO:(const std::shared_ptr<IO> &)io endpoint:(NSDictionary *)endpoint
         processes:(NSArray<NSNumber *> *)processes system:(BOOL)system output:(BOOL)output {
     auto held = io;
+    if (endpoint) {
+        io->device = [endpoint[@"object"] unsignedIntValue];
+        if (_asyncSetup) _opening.push_back({io, io->device});
+    }
     auto open = ^{
         @autoreleasepool {
+#ifdef PATCH_RIBBON_VERIFY
+            if (output) {
+                opensEntered.fetch_add(1);
+                if (opensHeld.fetch_sub(1) > 0) dispatch_semaphore_wait(openGate, DISPATCH_TIME_FOREVER);
+            }
+#endif
             OSStatus status = noErr;
             if (endpoint) {
-                held->device = [endpoint[@"object"] unsignedIntValue];
                 if (!output) {
                     AVAuthorizationStatus permission = [AVCaptureDevice authorizationStatusForMediaType:AVMediaTypeAudio];
                     if (permission == AVAuthorizationStatusDenied || permission == AVAuthorizationStatusRestricted) {
@@ -1183,20 +1278,30 @@ double callbackAge(const IO &io) {
                        endpoint:(NSDictionary *)endpoint processes:(NSArray<NSNumber *> *)processes
                          system:(BOOL)system output:(BOOL)output {
     const auto key = utf8(identifier);
+    std::shared_ptr<IO> stuck;
     if (auto existing = next.find(key); existing != next.end()) return existing->second;
     if (auto existing = old.find(key); existing != old.end()) {
         auto io = existing->second;
         const auto status = io->result.load();
         bool running = status == noErr;
-        const bool retryFailed = status != noErr && status != pending &&
-            NSProcessInfo.processInfo.systemUptime - io->requestedAt > 10;
-        const bool stalled = running && callbackAge(*io) > 2.5;
+        const auto now = NSProcessInfo.processInfo.systemUptime;
+        const bool retryFailed = status != noErr && status != pending && now - io->requestedAt > 10;
+        // The abandoned open owns its IO. If Core Audio ever returns, the last
+        // reference closes it. Never leave more than two blocked per device, however
+        // they came about. An open waiting for a permission prompt goes ahead by
+        // itself after the answer.
+        const bool prompting = status == pending && awaitingMicrophonePrompt(endpoint);
+        if (prompting) io->promptSeenAt = now;
+        const bool retryStuck = status == pending && endpoint && !prompting &&
+            openOverdue(*io, now) > reopenDelay(io->attempt) && [self blockedOpensOn:io->device] < maxBlockedOpens;
+        const bool stalled = running && std::min(callbackAge(*io), now - _stallsCountFrom) > stallTimeout;
         const bool rateChanged = running && io->device != kAudioObjectUnknown &&
             nominalRate(io->device) != io->rate;
-        if (!stalled && !rateChanged && !retryFailed) {
+        if (!stalled && !rateChanged && !retryFailed && !retryStuck) {
             next.emplace(key, io);
             return io;
         }
+        if (retryStuck) stuck = io;
     }
     const bool background = _asyncSetup;
     auto io = std::shared_ptr<IO>(new IO, [background](IO *node) {
@@ -1210,6 +1315,7 @@ double callbackAge(const IO &io) {
         }
     });
     io->safeMute = _safeMute;
+    if (stuck) io->attempt = stuck->attempt + 1;
     next.emplace(key, io);
     [self beginIO:io endpoint:endpoint processes:processes system:system output:output];
     return io;
@@ -1226,7 +1332,8 @@ double callbackAge(const IO &io) {
 }
 
 - (void)rebuildWithRoutes:(NSArray<NSDictionary *> *)routes {
-    [self rebuildWithRoutes:routes inputs:[self endpointsForInput:YES] outputs:[self endpointsForInput:NO]];
+    [self rebuildWithRoutes:routes inputs:_suspended ? @[] : [self endpointsForInput:YES]
+                    outputs:_suspended ? @[] : [self endpointsForInput:NO]];
 }
 
 - (void)rebuildWithRoutes:(NSArray<NSDictionary *> *)routes inputs:(NSArray *)inputDevices outputs:(NSArray *)outputDevices {
@@ -1243,6 +1350,11 @@ double callbackAge(const IO &io) {
     for (NSDictionary *route in routes) {
         NSString *identifier = route[@"id"], *destID = route[@"destEndpointId"];
         if (![route[@"enabled"] boolValue]) continue;
+        if (_suspended) {
+            statuses[identifier] = routeError(@"retrying",
+                @"macOS audio is restarting for the virtual cable change. This route resumes by itself.");
+            continue;
+        }
         NSDictionary *dest = destinations[destID];
         if (!dest) {
             statuses[identifier] = routeError(@"waiting_output", @"The destination is disconnected.");
@@ -1293,6 +1405,21 @@ double callbackAge(const IO &io) {
         outputNodes.emplace(utf8(destID), output);
 
         const OSStatus sourceResult = source->result.load(), outputResult = output->result.load();
+        if (openStuck(*output) || openStuck(*source)) {
+            const bool outputLate = openStuck(*output);
+            NSDictionary *device = outputLate ? dest : input;
+            const IO &late = outputLate ? *output : *source;
+            statuses[identifier] = awaitingMicrophonePrompt(device)
+                ? routeError(@"retrying", [NSString stringWithFormat:@"Answer the macOS microphone prompt to open %@. "
+                    @"macOS asks for every device that has inputs, even for playback.", device[@"name"]])
+                : !device ? routeError(@"retrying", @"macOS has not started this capture yet. "
+                    @"Answer the System Audio Recording prompt if one is open.")
+                : late.attempt || openOverdue(late, NSProcessInfo.processInfo.systemUptime) > openTimeout
+                ? routeError(@"error", [NSString stringWithFormat:@"%@ is not responding. Patch Ribbon keeps trying. "
+                    @"Restart the device or its software, or choose another one.", device[@"name"]])
+                : routeError(@"retrying", @"Opening Core Audio. Check for a macOS permission prompt.");
+            continue;
+        }
         if (sourceResult == pending || outputResult == pending) {
             statuses[identifier] = routeError(@"retrying", @"Opening Core Audio. Check for a macOS permission prompt.");
             continue;
@@ -1425,8 +1552,8 @@ double callbackAge(const IO &io) {
     if (auto item = _bindings.find(utf8(identifier)); item != _bindings.end()) {
         const auto &binding = item->second;
         const auto &feed = *binding.feed;
-        const bool sourceStale = callbackAge(*binding.source) > 2.5;
-        const bool outputStale = callbackAge(*binding.output) > 2.5;
+        const bool sourceStale = callbackAge(*binding.source) > stallTimeout;
+        const bool outputStale = callbackAge(*binding.output) > stallTimeout;
         const bool inputSignal = feed.input.left.load() > 0.00001f || feed.input.right.load() > 0.00001f;
         status[@"sourceState"] = sourceStale ? @"retrying" : inputSignal ? @"running" : @"no_signal";
         status[@"destState"] = outputStale ? @"retrying" : @"running";
@@ -1455,14 +1582,14 @@ double callbackAge(const IO &io) {
     NSMutableDictionary *routes = [NSMutableDictionary dictionary], *dests = [NSMutableDictionary dictionary];
     for (const auto &[id, binding] : _bindings) {
         const auto &feed = *binding.feed;
-        const bool input = callbackAge(*binding.source) <= 2.5, output = callbackAge(*binding.output) <= 2.5;
+        const bool input = callbackAge(*binding.source) <= stallTimeout, output = callbackAge(*binding.output) <= stallTimeout;
         routes[@(id.c_str())] = @[@(input ? feed.input.left.load() : 0), @(input ? feed.input.right.load() : 0),
             @(output ? feed.output.left.load() : 0), @(output ? feed.output.right.load() : 0),
             @(output ? feed.output.rmsL.load() : 0), @(output ? feed.output.rmsR.load() : 0), @(feed.clipped.load()),
             @(input ? feed.input.rmsL.load() : 0), @(input ? feed.input.rmsR.load() : 0)];
     }
     for (const auto &[id, io] : _outputNodes) {
-        const bool live = io->result.load() == noErr && callbackAge(*io) <= 2.5;
+        const bool live = io->result.load() == noErr && callbackAge(*io) <= stallTimeout;
         dests[@(id.c_str())] = @[@(live ? io->output.left.load() : 0), @(live ? io->output.right.load() : 0),
             @(live ? io->output.rmsL.load() : 0), @(live ? io->output.rmsR.load() : 0), @(io->clipped.load())];
     }
@@ -1471,6 +1598,78 @@ double callbackAge(const IO &io) {
 
 #ifdef PATCH_RIBBON_VERIFY
 + (BOOL)verifyCallbackMix { return ::verifyCallbackMix(); }
++ (void)verifyHoldOpens:(int)count { opensHeld.store(count); }
++ (void)verifyReleaseOpen { dispatch_semaphore_signal(openGate); }
++ (int)verifyOpenCount { return opensEntered.load(); }
++ (int)verifyLiveNodes { return liveNodes.load(); }
+- (void)verifyAdvance:(double)seconds {
+    mach_timebase_info_data_t timebase{};
+    mach_timebase_info(&timebase);
+    const auto ticks = static_cast<uint64_t>(seconds * 1e9 * timebase.denom / timebase.numer);
+    _stallsCountFrom -= seconds;
+    for (auto *nodes : {&_sources, &_outputs}) {
+        for (auto &[key, io] : *nodes) {
+            io->requestedAt -= seconds;
+            if (io->promptSeenAt > 0) io->promptSeenAt -= seconds;
+            if (auto last = io->lastCallback.load()) io->lastCallback.store(last - ticks);
+        }
+    }
+}
++ (NSString *)verifySleepWake {
+    PRAudioGraph *graph = [PRAudioGraph new];
+    auto io = std::make_shared<IO>();
+    io->result.store(noErr);
+    graph->_outputs = {{"stream", io}};
+    const auto callback = [&] { render(0, nullptr, nullptr, nullptr, nullptr, nullptr, io.get()); };
+    const auto kept = [&] {
+        Nodes next;
+        return [graph nodeForKey:@"stream" old:graph->_outputs ready:next endpoint:@{@"object": @0}
+                       processes:nil system:NO output:YES] == io;
+    };
+    const auto post = [](NSNotificationName name) {
+        [NSWorkspace.sharedWorkspace.notificationCenter postNotificationName:name object:NSWorkspace.sharedWorkspace];
+    };
+
+    callback();
+    [graph verifyAdvance:2.4];
+    if (!kept()) return @"a short gap keeps the stream";
+    [graph verifyAdvance:0.2];
+    if (kept()) return @"an awake stall is rebuilt";
+
+    callback();
+    post(NSWorkspaceWillSleepNotification);
+    [graph verifyAdvance:20];
+    if (!kept()) return @"a device stopped for sleep is left alone";
+    post(NSWorkspaceDidWakeNotification);
+    [graph verifyAdvance:2.4];
+    if (!kept()) return @"a stream gets time to resume after wake";
+    callback();
+    [graph verifyAdvance:2.4];
+    if (!kept()) return @"a resumed stream survives the sleep";
+
+    // The callback clock runs on through eight hours of sleep. Uptime does not.
+    callback();
+    post(NSWorkspaceWillSleepNotification);
+    mach_timebase_info_data_t timebase{};
+    mach_timebase_info(&timebase);
+    io->lastCallback.fetch_sub(8ull * 3600 * 1000000000 * timebase.denom / timebase.numer);
+    if (callbackAge(*io) < 8 * 3600 - 1 || !kept()) return @"a check before the wake notice keeps the stream";
+    post(NSWorkspaceDidWakeNotification);
+    if (!kept()) return @"a long sleep keeps the stream";
+
+    callback();
+    post(NSWorkspaceWillSleepNotification);
+    [graph verifyAdvance:20];
+    post(NSWorkspaceDidWakeNotification);
+    [graph verifyAdvance:2.6];
+    if (kept()) return @"a stream that stays dead after wake is rebuilt";
+
+    callback();
+    post(NSWorkspaceWillSleepNotification);
+    [graph verifyAdvance:63];
+    if (kept()) return @"a missing wake notice cannot hide a dead stream";
+    return nil;
+}
 + (NSDictionary *)verifyPlayback:(NSDictionary *)endpoint {
     IO output;
     auto muted = std::make_shared<std::atomic<bool>>(true);

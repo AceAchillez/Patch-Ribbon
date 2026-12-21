@@ -57,6 +57,23 @@ bool includesRouterProcess(DWORD source) {
     return false;
 }
 
+// A removed route stays published this long at most while its 15 ms fade-out plays.
+constexpr ULONGLONG kFadeOutBudgetMs = 60;
+// Windows publishes a returning endpoint with a burst of notifications; let them settle.
+constexpr DWORD kDeviceSettleMs = 120;
+
+// Sleeps before a reconnect attempt. A device notification ends the sleep early, so an
+// endpoint that has come back is reopened at once instead of after the remaining backoff.
+// Returns false when the stream thread is stopping.
+bool waitForRetry(HANDLE stop, HANDLE deviceWake, DWORD ms, bool* deviceChanged = nullptr) {
+    const HANDLE handles[] = {stop, deviceWake};
+    const DWORD result = WaitForMultipleObjects(ARRAYSIZE(handles), handles, FALSE, ms);
+    if (result == WAIT_OBJECT_0) return false;
+    const bool changed = result == WAIT_OBJECT_0 + 1;
+    if (deviceChanged) *deviceChanged = changed;
+    return !changed || WaitForSingleObject(stop, kDeviceSettleMs) != WAIT_OBJECT_0;
+}
+
 struct AtomicMeter {
     std::atomic<float> peakL{0.0f};
     std::atomic<float> peakR{0.0f};
@@ -230,6 +247,7 @@ struct RoutingEngine::SourceNode {
     HANDLE wakeControl = nullptr;
 
     Handle stopEvent = makeEvent(true);
+    Handle deviceWake = makeEvent(); // Set by the control thread after a device notification
     std::atomic<bool> exited{false};
     std::atomic<bool> permanentError{false};
     std::atomic<uint64_t> lastDeviceEventGen{0};
@@ -522,9 +540,9 @@ private:
                     return;
                 }
                 setNodeStatus(RouteState::Retrying, friendlyAudioError(e.code, e.action));
-                const DWORD w = WaitForSingleObject(stopEvent.get(), backoffMs);
-                if (w == WAIT_OBJECT_0) return;
-                backoffMs = std::min<DWORD>(5000, backoffMs * 2);
+                bool deviceChanged = false;
+                if (!waitForRetry(stopEvent.get(), deviceWake.get(), backoffMs, &deviceChanged)) return;
+                backoffMs = deviceChanged ? 500 : std::min<DWORD>(5000, backoffMs * 2);
             }
         }
     }
@@ -603,7 +621,7 @@ private:
             try {
                 if (!isEndpointActive(enumerator.Get(), captureEndpointId)) {
                     setNodeStatus(RouteState::WaitingForOutput, L"Input device offline — waiting to reconnect.");
-                    if (WaitForSingleObject(stopEvent.get(), 400) == WAIT_OBJECT_0) return;
+                    if (!waitForRetry(stopEvent.get(), deviceWake.get(), 400)) return;
                     continue;
                 }
                 auto device = openEndpoint(enumerator.Get(), captureEndpointId);
@@ -668,8 +686,9 @@ private:
                 }
                 setNodeStatus(endpointLost(e.code) ? RouteState::WaitingForOutput : RouteState::Retrying,
                     friendlyAudioError(e.code, e.action));
-                if (WaitForSingleObject(stopEvent.get(), backoffMs) == WAIT_OBJECT_0) return;
-                backoffMs = std::min<DWORD>(5000, backoffMs * 2);
+                bool deviceChanged = false;
+                if (!waitForRetry(stopEvent.get(), deviceWake.get(), backoffMs, &deviceChanged)) return;
+                backoffMs = deviceChanged ? 400 : std::min<DWORD>(5000, backoffMs * 2);
             }
         }
     }
@@ -682,6 +701,7 @@ struct RoutingEngine::DestNode {
     const std::atomic<uint64_t>& globalDeviceEventGen;
 
     Handle stopEvent = makeEvent(true);
+    Handle deviceWake = makeEvent(); // Set by the control thread after a device notification
     std::atomic<bool> anySolo{false};
     std::atomic<bool> busClipped{false};
     std::atomic<bool> permanentError{false};
@@ -784,7 +804,7 @@ private:
                     if (!isEndpointActive(enumerator.Get(), endpointId)) {
                         setNodeStatus(RouteState::WaitingForOutput, L"Output unavailable — waiting for " + endpointName + L".");
                         masterMeter.clear();
-                        if (WaitForSingleObject(stopEvent.get(), 400) == WAIT_OBJECT_0) return;
+                        if (!waitForRetry(stopEvent.get(), deviceWake.get(), 400)) return;
                         continue;
                     }
                     auto device = openEndpoint(enumerator.Get(), endpointId);
@@ -1021,8 +1041,9 @@ private:
                     masterMeter.clear();
                     setNodeStatus(endpointLost(e.code) ? RouteState::WaitingForOutput : RouteState::Retrying,
                         friendlyAudioError(e.code, e.action));
-                    if (WaitForSingleObject(stopEvent.get(), backoffMs) == WAIT_OBJECT_0) return;
-                    backoffMs = std::min<DWORD>(5000, backoffMs * 2);
+                    bool deviceChanged = false;
+                    if (!waitForRetry(stopEvent.get(), deviceWake.get(), backoffMs, &deviceChanged)) return;
+                    backoffMs = deviceChanged ? 400 : std::min<DWORD>(5000, backoffMs * 2);
                 }
             }
         } catch (const AudioError& e) {
@@ -1098,6 +1119,9 @@ RoutingEngine::~RoutingEngine() {
     std::vector<std::shared_ptr<DestNode>> retireDst;
     {
         std::lock_guard lock(mutex);
+        fadingFeeds.clear();
+        retireSrc.swap(pendingRetireSrc);
+        retireDst.swap(pendingRetireDst);
         for (auto& [k, n] : sourceNodes) retireSrc.push_back(std::move(n));
         for (auto& [k, n] : destNodes) retireDst.push_back(std::move(n));
         sourceNodes.clear();
@@ -1105,6 +1129,34 @@ RoutingEngine::~RoutingEngine() {
         routes.clear();
     }
     retireSrc.clear();
+    retireDst.clear();
+}
+
+// Keeps a removed feed published until its fade-out has played. The control thread drops
+// it afterwards, so the thread that removed the route (the UI thread) never waits.
+void RoutingEngine::beginFadeLocked(const RouteConfig& publishedAs, const std::shared_ptr<RouteFeed>& feed) {
+    if (!feed) return;
+    feed->retiring.store(true, std::memory_order_release);
+    // Nothing audible to fade, or no control thread to finish it: the next rebuild cuts it.
+    if (!publishedAs.enabled || !controlAlive.load(std::memory_order_acquire)) return;
+    fadingFeeds.push_back({publishedAs, feed, GetTickCount64() + kFadeOutBudgetMs});
+    SetEvent(wakeControlEvent.get());
+}
+
+// Stream threads are joined when a node is destroyed. Do that on the control thread
+// rather than on the caller, which is usually the UI thread.
+void RoutingEngine::deferRetire(std::vector<std::shared_ptr<SourceNode>>& retireSrc,
+    std::vector<std::shared_ptr<DestNode>>& retireDst) {
+    if (retireSrc.empty() && retireDst.empty()) return;
+    if (controlAlive.load(std::memory_order_acquire)) {
+        {
+            std::lock_guard lock(mutex);
+            for (auto& n : retireSrc) pendingRetireSrc.push_back(std::move(n));
+            for (auto& n : retireDst) pendingRetireDst.push_back(std::move(n));
+        }
+        SetEvent(wakeControlEvent.get());
+    }
+    retireSrc.clear(); // Without a control thread the nodes are joined here
     retireDst.clear();
 }
 
@@ -1170,13 +1222,20 @@ void RoutingEngine::controlLoop() {
         SessionInventory inventory;
         ULONGLONG refreshAt = 0;
         uint64_t lastGeneration = 0;
+        uint64_t nodesNotifiedGen = 0;
+        struct AliveFlag {
+            std::atomic<bool>& flag;
+            explicit AliveFlag(std::atomic<bool>& f) : flag(f) { flag.store(true, std::memory_order_release); }
+            ~AliveFlag() { flag.store(false, std::memory_order_release); }
+        } alive(controlAlive);
         for (;;) {
             // An empty tray session has no stream to maintain. Never suspend
             // pending saves, offline routes, or the app-relaunch monitor.
             bool idle = false;
             if (!windowVisible.load()) {
                 std::lock_guard lock(mutex);
-                idle = routes.empty() && !stateDirty &&
+                idle = routes.empty() && !stateDirty && fadingFeeds.empty() &&
+                    pendingRetireSrc.empty() && pendingRetireDst.empty() &&
                     (deviceEventGen.load(std::memory_order_acquire) == lastGeneration);
             }
             if (idle) {
@@ -1184,9 +1243,42 @@ void RoutingEngine::controlLoop() {
                 if (WaitForMultipleObjects(ARRAYSIZE(events), events, FALSE, INFINITE) == WAIT_OBJECT_0) return;
                 continue;
             }
+
+            // Work handed over by other threads: wake reconnecting streams after a device
+            // change, drop feeds whose fade-out has finished, and join retired stream threads.
+            bool fading = false;
+            try {
+                std::vector<std::shared_ptr<SourceNode>> handedSrc;
+                std::vector<std::shared_ptr<DestNode>> handedDst;
+                {
+                    std::lock_guard lock(mutex);
+                    const auto notified = deviceEventGen.load(std::memory_order_acquire);
+                    if (notified != nodesNotifiedGen) {
+                        nodesNotifiedGen = notified;
+                        for (auto& [k, n] : sourceNodes) SetEvent(n->deviceWake.get());
+                        for (auto& [k, n] : destNodes) SetEvent(n->deviceWake.get());
+                    }
+                    handedSrc.swap(pendingRetireSrc);
+                    handedDst.swap(pendingRetireDst);
+                    if (!fadingFeeds.empty()) {
+                        const auto tick = GetTickCount64();
+                        const auto finished = std::erase_if(fadingFeeds, [tick](const FadingFeed& f) {
+                            return f.feed->retiredFadeDone.load(std::memory_order_acquire) || tick >= f.deadline;
+                        });
+                        if (finished) rebuildGraphLocked(handedSrc, handedDst);
+                        fading = !fadingFeeds.empty();
+                    }
+                }
+            } catch (...) {
+            }
+            if (fading) {
+                // A fade lasts a few buffers. Finish it before the heavier inventory pass.
+                if (WaitForSingleObject(stopControlEvent.get(), 5) == WAIT_OBJECT_0) return;
+                continue;
+            }
+
             std::vector<std::shared_ptr<SourceNode>> retireSrc;
             std::vector<std::shared_ptr<DestNode>> retireDst;
-            Json pendingSaveDoc;
             bool shouldSaveNow = false;
 
             try {
@@ -1324,37 +1416,16 @@ void RoutingEngine::controlLoop() {
 
                 if (needsRebuild) rebuildGraphLocked(retireSrc, retireDst);
 
-                // Debounced 500 ms persistence snapshot (written OFF-LOCK below!)
-                if (stateDirty && stateDirtySince > 0 && (GetTickCount64() - stateDirtySince) >= 500) {
-                    stateDirty = false;
-                    stateDirtySince = 0;
-                    shouldSaveNow = true;
-                    pendingSaveDoc = Json::object();
-                    pendingSaveDoc["version"] = 2;
-                    pendingSaveDoc["restoreOnLaunch"] = restoreOnLaunch.load(std::memory_order_relaxed);
-                    Json rArr = Json::array();
-                    for (const auto& e : routes) rArr.push(routeConfigToJson(e.config));
-                    pendingSaveDoc["routes"] = std::move(rArr);
-                    Json sArr = Json::array();
-                    for (const auto& s : snapshots) {
-                        Json sj = Json::object();
-                        sj["slot"] = s.slot;
-                        sj["name"] = s.name;
-                        sj["populated"] = s.populated;
-                        Json sr = Json::array();
-                        for (const auto& rc : s.routes) sr.push(routeConfigToJson(rc));
-                        sj["routes"] = std::move(sr);
-                        sArr.push(std::move(sj));
-                    }
-                    pendingSaveDoc["snapshots"] = std::move(sArr);
-                }
+                // Debounced 500 ms persistence. The snapshot is taken and written below,
+                // off this lock and in order with any explicit flush.
+                shouldSaveNow = stateDirty && stateDirtySince > 0 && (GetTickCount64() - stateDirtySince) >= 500;
             } catch (...) {
             }
 
             // Destroy retired worker nodes & flush state strictly OUTSIDE engine.mutex!
             retireSrc.clear();
             retireDst.clear();
-            if (shouldSaveNow) writeStateSnapshot(pendingSaveDoc);
+            if (shouldSaveNow) saveStateIfDirty();
 
             const DWORD wait = WaitForMultipleObjects(ARRAYSIZE(events), events, FALSE, 250);
             if (wait == WAIT_OBJECT_0) return;
@@ -1372,6 +1443,33 @@ void RoutingEngine::rebuildGraphLocked(std::vector<std::shared_ptr<SourceNode>>&
     std::unordered_map<std::wstring, std::vector<std::shared_ptr<RouteFeed>>> wantedDests;
     std::unordered_map<std::wstring, std::wstring> destNames;
 
+    const auto registerFeed = [&](const RouteConfig& config, const std::shared_ptr<RouteFeed>& feed,
+                                  bool existingNodesOnly) {
+        if (config.sourceKind == SourceKind::App && config.sourcePid == 0) {
+            // Waiting for app relaunch — keep destination registered if other routes share it
+        } else {
+            const std::string sKey = config.sourceKind == SourceKind::App
+                ? ("app:" + std::to_string(config.sourcePid))
+                : config.sourceKind == SourceKind::SystemAudio
+                    ? "sys:all"
+                    : ("cap:" + toUtf8(config.sourceEndpointId));
+            const auto live = sourceNodes.find(sKey);
+            const bool liveNode = live != sourceNodes.end() &&
+                !live->second->exited.load(std::memory_order_acquire) &&
+                !live->second->permanentError.load(std::memory_order_acquire);
+            if (!existingNodesOnly || liveNode) {
+                wantedSources[sKey].push_back(feed);
+                sourceSpecs[sKey] = {config.sourceKind, config.sourcePid, config.sourceEndpointId};
+            }
+        }
+
+        if (!config.destEndpointId.empty() &&
+            (!existingNodesOnly || destNodes.find(config.destEndpointId) != destNodes.end())) {
+            wantedDests[config.destEndpointId].push_back(feed);
+            destNames[config.destEndpointId] = config.destName;
+        }
+    };
+
     for (auto& e : routes) {
         if (!e.feed) continue;
         e.feed->gainDb.store(e.config.gainDb, std::memory_order_relaxed);
@@ -1385,24 +1483,11 @@ void RoutingEngine::rebuildGraphLocked(std::vector<std::shared_ptr<SourceNode>>&
         e.feed->packedDestCh.store(packChannels(e.config.destChL, e.config.destChR), std::memory_order_relaxed);
 
         if (!e.config.enabled) continue;
-
-        if (e.config.sourceKind == SourceKind::App && e.config.sourcePid == 0) {
-            // Waiting for app relaunch — keep destination registered if other routes share it
-        } else {
-            const std::string sKey = e.config.sourceKind == SourceKind::App
-                ? ("app:" + std::to_string(e.config.sourcePid))
-                : e.config.sourceKind == SourceKind::SystemAudio
-                    ? "sys:all"
-                    : ("cap:" + toUtf8(e.config.sourceEndpointId));
-            wantedSources[sKey].push_back(e.feed);
-            sourceSpecs[sKey] = {e.config.sourceKind, e.config.sourcePid, e.config.sourceEndpointId};
-        }
-
-        if (!e.config.destEndpointId.empty()) {
-            wantedDests[e.config.destEndpointId].push_back(e.feed);
-            destNames[e.config.destEndpointId] = e.config.destName;
-        }
+        registerFeed(e.config, e.feed, false);
     }
+    // A removed route keeps feeding the streams it already had until its fade-out ends.
+    // It never opens a stream of its own.
+    for (const auto& f : fadingFeeds) registerFeed(f.config, f.feed, true);
 
     // Move unused or exited source nodes to retireSrc (joined OUTSIDE mutex)
     for (auto it = sourceNodes.begin(); it != sourceNodes.end();) {
@@ -1537,8 +1622,7 @@ std::string RoutingEngine::addRoute(RouteConfig config) {
         rebuildGraphLocked(retireSrc, retireDst);
         markStateDirtyLocked();
     }
-    retireSrc.clear();
-    retireDst.clear();
+    deferRetire(retireSrc, retireDst);
     notifyTopologyChanged();
     return id;
 }
@@ -1546,37 +1630,25 @@ std::string RoutingEngine::addRoute(RouteConfig config) {
 bool RoutingEngine::removeRoute(const std::string& id) {
     std::vector<std::shared_ptr<SourceNode>> retireSrc;
     std::vector<std::shared_ptr<DestNode>> retireDst;
-    std::shared_ptr<RouteFeed> fadingFeed;
     {
         std::lock_guard lock(mutex);
         auto it = std::find_if(routes.begin(), routes.end(), [&](const RouteEntry& e) { return e.config.id == id; });
         if (it == routes.end()) return false;
         pushUndoLocked("Remove route");
-        fadingFeed = it->feed;
-        if (fadingFeed) fadingFeed->retiring.store(true, std::memory_order_release);
-    }
-    // Wait up to 25 ms for smooth fade-out before detaching feed from DestNode
-    if (fadingFeed) {
-        const ULONGLONG deadline = GetTickCount64() + 25;
-        while (!fadingFeed->retiredFadeDone.load(std::memory_order_acquire) && GetTickCount64() < deadline) {
-            Sleep(3);
-        }
-    }
-    {
-        std::lock_guard lock(mutex);
-        routes.erase(std::remove_if(routes.begin(), routes.end(), [&](const RouteEntry& e) { return e.config.id == id; }), routes.end());
+        // The route leaves the list now. Its feed fades out on the streams it already
+        // has and the control thread detaches it, so this call returns without waiting.
+        beginFadeLocked(it->config, it->feed);
+        routes.erase(it);
         rebuildGraphLocked(retireSrc, retireDst);
         markStateDirtyLocked();
     }
-    retireSrc.clear();
-    retireDst.clear();
+    deferRetire(retireSrc, retireDst);
     return true;
 }
 
 bool RoutingEngine::updateRoute(const std::string& id, const Json& patch) {
     std::vector<std::shared_ptr<SourceNode>> retireSrc;
     std::vector<std::shared_ptr<DestNode>> retireDst;
-    std::shared_ptr<RouteFeed> oldRetiringFeed;
     bool destChanged = false;
     {
         std::lock_guard lock(mutex);
@@ -1612,13 +1684,13 @@ bool RoutingEngine::updateRoute(const std::string& id, const Json& patch) {
             const std::wstring nextDest = v->asWide();
             if (nextDest != e.config.destEndpointId) {
                 pushUndoLocked("Change destination");
+                // Connection-scoped feed replacement: the old feed fades out on the old
+                // destination while a fresh feed starts on the new one.
+                beginFadeLocked(e.config, e.feed);
                 e.config.destEndpointId = nextDest;
                 for (const auto& ep : cachedOutputs) {
                     if (ep.id == e.config.destEndpointId) { e.config.destName = ep.name; break; }
                 }
-                // Connection-scoped feed replacement: fade out old feed, allocate fresh feed for new DestNode!
-                oldRetiringFeed = e.feed;
-                if (oldRetiringFeed) oldRetiringFeed->retiring.store(true, std::memory_order_release);
                 auto freshFeed = std::make_shared<RouteFeed>();
                 freshFeed->routeId = e.config.id;
                 freshFeed->smoothedFaderLinear = dbToLinear(e.config.gainDb);
@@ -1640,23 +1712,11 @@ bool RoutingEngine::updateRoute(const std::string& id, const Json& patch) {
             e.feed->packedDestCh.store(packChannels(e.config.destChL, e.config.destChR), std::memory_order_relaxed);
         }
 
-        if (topologyChanged && !destChanged) rebuildGraphLocked(retireSrc, retireDst);
+        if (topologyChanged) rebuildGraphLocked(retireSrc, retireDst);
         markStateDirtyLocked();
     }
 
-    if (destChanged) {
-        if (oldRetiringFeed) {
-            const ULONGLONG deadline = GetTickCount64() + 25;
-            while (!oldRetiringFeed->retiredFadeDone.load(std::memory_order_acquire) && GetTickCount64() < deadline) {
-                Sleep(3);
-            }
-        }
-        std::lock_guard lock(mutex);
-        rebuildGraphLocked(retireSrc, retireDst);
-    }
-
-    retireSrc.clear();
-    retireDst.clear();
+    deferRetire(retireSrc, retireDst);
     return true;
 }
 
@@ -1673,8 +1733,7 @@ void RoutingEngine::clearAllRoutes() {
         rebuildGraphLocked(retireSrc, retireDst);
         markStateDirtyLocked();
     }
-    retireSrc.clear();
-    retireDst.clear();
+    deferRetire(retireSrc, retireDst);
 }
 
 bool RoutingEngine::undo() {
@@ -1701,8 +1760,7 @@ bool RoutingEngine::undo() {
         rebuildGraphLocked(retireSrc, retireDst);
         markStateDirtyLocked();
     }
-    retireSrc.clear();
-    retireDst.clear();
+    deferRetire(retireSrc, retireDst);
     notifyTopologyChanged();
     return true;
 }
@@ -1825,8 +1883,7 @@ bool RoutingEngine::recallSnapshot(int slot) {
         rebuildGraphLocked(retireSrc, retireDst);
         markStateDirtyLocked();
     }
-    retireSrc.clear();
-    retireDst.clear();
+    deferRetire(retireSrc, retireDst);
     notifyTopologyChanged();
     return true;
 }
@@ -2216,30 +2273,55 @@ void RoutingEngine::writeStateSnapshot(const Json& doc) {
     }
 }
 
+Json RoutingEngine::buildStateDocLocked() const {
+    Json doc = Json::object();
+    doc["version"] = 2;
+    doc["restoreOnLaunch"] = restoreOnLaunch.load(std::memory_order_relaxed);
+    Json rArr = Json::array();
+    for (const auto& e : routes) rArr.push(routeConfigToJson(e.config));
+    doc["routes"] = std::move(rArr);
+    Json sArr = Json::array();
+    for (const auto& s : snapshots) {
+        Json sj = Json::object();
+        sj["slot"] = s.slot;
+        sj["name"] = s.name;
+        sj["populated"] = s.populated;
+        Json sr = Json::array();
+        for (const auto& rc : s.routes) sr.push(routeConfigToJson(rc));
+        sj["routes"] = std::move(sr);
+        sArr.push(std::move(sj));
+    }
+    doc["snapshots"] = std::move(sArr);
+    return doc;
+}
+
+// Both writers below hold saveMutex from the moment they snapshot the state until the
+// file is committed. Snapshots therefore reach disk in the order they were taken, and
+// the two threads never open the same temporary file at once.
 void RoutingEngine::flushStateNow() {
     if (!options.persistState && options.statePathOverride.empty()) return;
-    Json doc = Json::object();
+    std::lock_guard saveLock(saveMutex);
+    Json doc;
     {
         std::lock_guard lock(mutex);
         stateDirty = false;
         stateDirtySince = 0;
-        doc["version"] = 2;
-        doc["restoreOnLaunch"] = restoreOnLaunch.load(std::memory_order_relaxed);
-        Json rArr = Json::array();
-        for (const auto& e : routes) rArr.push(routeConfigToJson(e.config));
-        doc["routes"] = std::move(rArr);
-        Json sArr = Json::array();
-        for (const auto& s : snapshots) {
-            Json sj = Json::object();
-            sj["slot"] = s.slot;
-            sj["name"] = s.name;
-            sj["populated"] = s.populated;
-            Json sr = Json::array();
-            for (const auto& rc : s.routes) sr.push(routeConfigToJson(rc));
-            sj["routes"] = std::move(sr);
-            sArr.push(std::move(sj));
-        }
-        doc["snapshots"] = std::move(sArr);
+        doc = buildStateDocLocked();
+    }
+    writeStateSnapshot(doc);
+}
+
+// The control thread's debounced save. Skips the write when an explicit flush has
+// already stored the change it was woken for.
+void RoutingEngine::saveStateIfDirty() {
+    std::lock_guard saveLock(saveMutex);
+    Json doc;
+    {
+        std::lock_guard lock(mutex);
+        if (!stateDirty) return;
+        stateDirty = false;
+        stateDirtySince = 0;
+        doc = buildStateDocLocked();
     }
     writeStateSnapshot(doc);
 }

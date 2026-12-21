@@ -7,6 +7,7 @@
 #include <climits>
 #include <cstdlib>
 #include <cstring>
+#include <notify.h>
 #include <os/lock.h>
 #include <vector>
 
@@ -255,6 +256,15 @@ BOOL coreAudioHasPatchRibbonCables(NSUInteger *outDeviceCount) {
     return matched > 0;
 }
 
+BOOL coreAudioHasDefaultOutput() {
+    AudioObjectPropertyAddress addr{kAudioHardwarePropertyDefaultOutputDevice,
+        kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain};
+    AudioObjectID device = kAudioObjectUnknown;
+    UInt32 size = sizeof(device);
+    return AudioObjectGetPropertyData(kAudioObjectSystemObject, &addr, 0, nullptr, &size, &device) == noErr &&
+        device != kAudioObjectUnknown;
+}
+
 NSString *cleanPrivilegeError(NSString *stderrText, int exitStatus, BOOL *outWasCanceled) {
     NSString *text = [stderrText stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet] ?: @"";
     if ([text containsString:@"(-128)"] ||
@@ -290,6 +300,7 @@ NSString *cleanPrivilegeError(NSString *stderrText, int exitStatus, BOOL *outWas
     NSInteger _cableCount;
     NSInteger _channelsPerCable;
     BOOL _busy;
+    BOOL _restartingAudio;
     NSString *_busyStatusText;
     NSString *_lastError;
     BOOL _hasObservedActive;
@@ -335,6 +346,13 @@ NSString *cleanPrivilegeError(NSString *stderrText, int exitStatus, BOOL *outWas
 - (BOOL)isBusy {
     os_unfair_lock_lock(&_lock);
     BOOL value = _busy;
+    os_unfair_lock_unlock(&_lock);
+    return value;
+}
+
+- (BOOL)isRestartingAudio {
+    os_unfair_lock_lock(&_lock);
+    BOOL value = _restartingAudio;
     os_unfair_lock_unlock(&_lock);
     return value;
 }
@@ -892,10 +910,8 @@ NSString *cleanPrivilegeError(NSString *stderrText, int exitStatus, BOOL *outWas
             quotedDestDriver];
     }
 
-    [script appendString:@"(/bin/launchctl kickstart -kp system/com.apple.audio.coreaudiod >/dev/null 2>&1 || /usr/bin/killall -9 coreaudiod >/dev/null 2>&1 || true)\n"];
-
     BOOL wasCanceled = NO;
-    NSString *execError = [self runPrivilegedShellScript:script wasCanceled:&wasCanceled];
+    NSString *execError = [self runScriptAndRestartAudio:script wasCanceled:&wasCanceled];
 
     if (execError) {
         [self finishOperationWithError:execError followUp:NO];
@@ -906,8 +922,8 @@ NSString *cleanPrivilegeError(NSString *stderrText, int exitStatus, BOOL *outWas
         return;
     }
 
-    // Give restarted coreaudiod up to ~1.2s on the background queue to publish the HAL endpoints.
-    for (int attempt = 0; attempt < 8; ++attempt) {
+    // Give restarted coreaudiod up to ~5s on the background queue to publish the HAL endpoints.
+    for (int attempt = 0; attempt < 33; ++attempt) {
         NSUInteger liveCount = 0;
         if (coreAudioHasPatchRibbonCables(&liveCount) && static_cast<NSInteger>(liveCount) == cableCount) {
             break;
@@ -954,14 +970,13 @@ NSString *cleanPrivilegeError(NSString *stderrText, int exitStatus, BOOL *outWas
     NSString *script = [NSString stringWithFormat:
         @"set -eu\n"
         @"rm -rf %@\n"
-        @"rm -f %@ %@\n"
-        @"(/bin/launchctl kickstart -kp system/com.apple.audio.coreaudiod >/dev/null 2>&1 || /usr/bin/killall -9 coreaudiod >/dev/null 2>&1 || true)\n",
+        @"rm -f %@ %@\n",
         posixSingleQuote(kInstalledDriverPath),
         posixSingleQuote(kConfigFilePath),
         posixSingleQuote([kConfigDirPath stringByAppendingPathComponent:@".cable.json.tmp"])];
 
     BOOL wasCanceled = NO;
-    NSString *execError = [self runPrivilegedShellScript:script wasCanceled:&wasCanceled];
+    NSString *execError = [self runScriptAndRestartAudio:script wasCanceled:&wasCanceled];
     if (execError) {
         [self finishOperationWithError:execError followUp:NO];
         return;
@@ -971,12 +986,55 @@ NSString *cleanPrivilegeError(NSString *stderrText, int exitStatus, BOOL *outWas
         return;
     }
 
-    for (int attempt = 0; attempt < 8; ++attempt) {
-        if (!coreAudioHasPatchRibbonCables(nullptr)) break;
+    for (int attempt = 0; attempt < 33; ++attempt) {
+        if (coreAudioHasDefaultOutput() && !coreAudioHasPatchRibbonCables(nullptr)) break;
         [NSThread sleepForTimeInterval:0.15];
     }
 
     [self finishOperationWithError:@"" followUp:YES];
+}
+
+// The script announces the restart after the password prompt and the file changes,
+// then gives the app a second to close its devices. Audio keeps running through the
+// prompt, and a cancelled or failed change never interrupts it.
+- (nullable NSString *)runScriptAndRestartAudio:(NSString *)changes wasCanceled:(BOOL *)outWasCanceled {
+    NSString *announcement = [@"com.aceachillez.patchribbon.audio-restart." stringByAppendingString:NSUUID.UUID.UUIDString];
+    __weak PRCableManager *weakSelf = self;
+    int token = NOTIFY_TOKEN_INVALID;
+    notify_register_dispatch(announcement.UTF8String, &token, dispatch_get_main_queue(), ^(int) {
+        [weakSelf audioWillRestart];
+    });
+    AudioObjectPropertyAddress restartedKey{kAudioHardwarePropertyServiceRestarted,
+        kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain};
+    dispatch_semaphore_t restarted = dispatch_semaphore_create(0);
+    dispatch_queue_t listenerQueue = dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0);
+    AudioObjectPropertyListenerBlock listener = ^(UInt32, const AudioObjectPropertyAddress *) {
+        dispatch_semaphore_signal(restarted);
+    };
+    AudioObjectAddPropertyListenerBlock(kAudioObjectSystemObject, &restartedKey, listenerQueue, listener);
+
+    NSString *script = [changes stringByAppendingFormat:
+        @"(/usr/bin/notifyutil -p %@ >/dev/null 2>&1 && /bin/sleep 1) || true\n"
+        @"(/bin/launchctl kickstart -kp system/com.apple.audio.coreaudiod >/dev/null 2>&1 || /usr/bin/killall -9 coreaudiod >/dev/null 2>&1 || true)\n",
+        announcement];
+    BOOL canceled = NO;
+    NSString *error = [self runPrivilegedShellScript:script wasCanceled:&canceled];
+    // Until this arrives, device queries can still answer from before the restart.
+    if (!error && !canceled) dispatch_semaphore_wait(restarted, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC));
+
+    AudioObjectRemovePropertyListenerBlock(kAudioObjectSystemObject, &restartedKey, listenerQueue, listener);
+    if (token != NOTIFY_TOKEN_INVALID) notify_cancel(token);
+    if (outWasCanceled) *outWasCanceled = canceled;
+    return error;
+}
+
+- (void)audioWillRestart {
+    os_unfair_lock_lock(&_lock);
+    const BOOL current = _busy;
+    if (current) _restartingAudio = YES;
+    os_unfair_lock_unlock(&_lock);
+    PRCableStatusHandler handler = self.onStatusChange;
+    if (current && handler) handler();
 }
 
 - (nullable NSString *)runPrivilegedShellScript:(NSString *)shellScript wasCanceled:(BOOL *)outWasCanceled {
@@ -1016,6 +1074,7 @@ NSString *cleanPrivilegeError(NSString *stderrText, int exitStatus, BOOL *outWas
     [self refreshCachedDiskState];
     os_unfair_lock_lock(&_lock);
     _busy = NO;
+    _restartingAudio = NO;
     _busyStatusText = @"";
     _lastError = error ?: @"";
     os_unfair_lock_unlock(&_lock);

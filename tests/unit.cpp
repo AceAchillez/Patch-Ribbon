@@ -385,6 +385,98 @@ void testGuardAndJson() {
     require(threw, "JSON depth > 64 must throw");
     std::cout << "[PASS] Feedback/loop guard & JSON surrogate/depth hardening\n";
 }
+
+// 6. The control thread's debounced save and an explicit flush from another thread
+//    must not collide: the newest state reaches disk and neither writer reports an error.
+void testConcurrentSaves() {
+    const auto dir = std::filesystem::temp_directory_path() /
+        ("patch-ribbon-save-race-" + std::to_string(GetCurrentProcessId()) + "-" + std::to_string(GetTickCount64()));
+    const auto path = dir / "state.json";
+    const std::wstring tmp = path.wstring() + L".tmp";
+    unsigned overlaps = 0;
+    constexpr int rounds = 5;
+    {
+        EngineOptions opts;
+        opts.statePathOverride = path.wstring();
+        RoutingEngine engine(opts);
+        bool value = true;
+        for (int round = 0; round < rounds; ++round) {
+            value = !value;
+            engine.setRestoreOnLaunch(value); // arms the 500 ms debounced save
+            // Wait for the control thread's temporary file, then save from this thread as well.
+            const auto deadline = GetTickCount64() + 1500;
+            while (GetTickCount64() < deadline) {
+                if (GetFileAttributesW(tmp.c_str()) != INVALID_FILE_ATTRIBUTES) { ++overlaps; break; }
+                std::this_thread::yield();
+            }
+            value = !value;
+            engine.setRestoreOnLaunch(value); // the newest state
+            engine.flushStateNow();
+            Sleep(120); // let a losing writer finish before reading the result
+            std::ifstream file(path, std::ios::binary);
+            const std::string contents((std::istreambuf_iterator<char>(file)), {});
+            const auto doc = Json::parse(contents);
+            require(doc.find("restoreOnLaunch") && doc.find("restoreOnLaunch")->asBool(!value) == value,
+                "an explicit flush must leave the newest state on disk");
+            const auto state = engine.getFullStateJson();
+            require(state.find("saveError") && state.find("saveError")->asString().empty(),
+                "overlapping saves must not report a save error");
+        }
+    }
+    std::filesystem::remove_all(dir);
+    std::cout << "[PASS] Overlapping debounced save and explicit flush (" << overlaps << " of " << rounds
+        << " rounds overlapped)\n";
+}
+
+// 7. Removing a route or changing its destination returns at once: the fade-out and the
+//    stream teardown happen on the control thread, not on the caller (the UI thread).
+void testRouteEditsDoNotBlock() {
+    EngineOptions opts;
+    opts.persistState = false;
+    RoutingEngine engine(opts);
+    Sleep(100); // let the control thread start
+    LARGE_INTEGER frequency{};
+    QueryPerformanceFrequency(&frequency);
+    const auto timedMs = [&](const auto& call) {
+        LARGE_INTEGER begin{}, end{};
+        QueryPerformanceCounter(&begin);
+        call();
+        QueryPerformanceCounter(&end);
+        return 1000.0 * static_cast<double>(end.QuadPart - begin.QuadPart) / static_cast<double>(frequency.QuadPart);
+    };
+    std::vector<double> removeMs, moveMs;
+    for (int i = 0; i < 9; ++i) {
+        RouteConfig r;
+        r.sourceKind = SourceKind::CaptureDevice;
+        r.sourceEndpointId = L"missing-input-" + std::to_wstring(i);
+        r.sourceName = L"Line " + std::to_wstring(i);
+        r.destEndpointId = L"missing-output-" + std::to_wstring(i);
+        r.destName = L"Bus " + std::to_wstring(i);
+        const auto id = engine.addRoute(r);
+        Sleep(30);
+        Json patch = Json::object();
+        patch["destEndpointId"] = std::string("moved-output-") + std::to_string(i);
+        moveMs.push_back(timedMs([&] { require(engine.updateRoute(id, patch), "route must accept a new destination"); }));
+        Sleep(30);
+        removeMs.push_back(timedMs([&] { require(engine.removeRoute(id), "route must be removable"); }));
+        require(engine.getFullStateJson().find("routes")->arr().empty(), "a removed route must leave the state at once");
+    }
+    std::sort(removeMs.begin(), removeMs.end());
+    std::sort(moveMs.begin(), moveMs.end());
+    const double removeMedian = removeMs[removeMs.size() / 2];
+    const double moveMedian = moveMs[moveMs.size() / 2];
+    require(removeMedian < 10.0, "removeRoute must not wait for the fade-out or a thread join");
+    require(moveMedian < 10.0, "a destination change must not wait for the fade-out or a thread join");
+    Sleep(150); // the control thread finishes the fades and joins the retired streams
+    RouteConfig again;
+    again.sourceKind = SourceKind::CaptureDevice;
+    again.sourceEndpointId = L"missing-input-0";
+    again.destEndpointId = L"missing-output-0";
+    require(!engine.addRoute(again).empty(), "routes must be addable after deferred teardown");
+    std::cout << "[PASS] Route removal and destination change return without waiting (median "
+        << removeMedian << " ms and " << moveMedian << " ms)\n";
+}
+
 // Optional integration mode. Start before verify-route.cjs and keep this
 // engine alive past fixture exit to exercise the persistent session cache.
 void watchFixtureSessions() {
@@ -423,6 +515,8 @@ int main(int argc, char** argv) {
         testRouteIdsAndAtomicBackup();
         testGuardAndJson();
         testHiddenSave();
+        testConcurrentSaves();
+        testRouteEditsDoNotBlock();
         std::cout << "ALL PATCH RIBBON UNIT TESTS PASSED\n";
         return 0;
     } catch (const std::exception& e) {

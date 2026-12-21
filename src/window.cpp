@@ -1,8 +1,10 @@
 #include "../native/Desk.hpp"
 #include "cable_manager.hpp"
 #include "engine.hpp"
+#include "patch-ribbon-version.h"
 #include <dwmapi.h>
 #include <shellapi.h>
+#include <string_view>
 
 namespace {
 using namespace patch_ribbon;
@@ -63,8 +65,9 @@ class WindowsEngine final : public Engine, public QAbstractNativeEventFilter {
     }
 
 public:
-    WindowsEngine()
-        : cableManager([this] {
+    explicit WindowsEngine(EngineOptions options = {})
+        : audio(std::move(options)),
+          cableManager([this] {
               audio.requestDeviceRefresh();
               cableRefreshRequested.store(true, std::memory_order_release);
           }) {
@@ -159,9 +162,81 @@ public:
         }
     }
 };
+// `PatchRibbon.exe --self-test <report.png>` checks a packaged build without
+// touching anything the user has: it does not take the single-instance lock or
+// signal a running copy, loads and saves no routes, opens no audio stream, and
+// draws the window off screen. It writes the picture and `<report.png>.json`,
+// and exits 0 only if every check passed.
+int selfTest(int argc,char** argv) {
+    QApplication::setStyle("Fusion");
+    QApplication app(argc,argv);
+    app.setApplicationName("Patch Ribbon");
+    applyTheme();
+    const QString picture = app.arguments().value(2);
+    const QString appDir = QDir::toNativeSeparators(QCoreApplication::applicationDirPath());
+    Object report;
+    bool ok = true;
+    const auto check = [&](const QString& name,bool passed,const QJsonValue& detail = {}) {
+        report[name] = Object{{"ok",passed},{"detail",detail}};
+        ok = ok && passed;
+    };
+    const auto modulePath = [](const wchar_t* name) {
+        wchar_t path[MAX_PATH] = {};
+        const HMODULE module = GetModuleHandleW(name);
+        return module && GetModuleFileNameW(module,path,MAX_PATH) ? QString::fromWCharArray(path) : QString();
+    };
+    report["version"] = PATCH_RIBBON_VERSION;
+    check("builtInStyle",QStyleFactory::keys().contains("Fusion",Qt::CaseInsensitive) &&
+          modulePath(L"qmodernwindowsstyle.dll").isEmpty(),QStyleFactory::keys().join(","));
+    check("platform",QGuiApplication::platformName() == "windows",QGuiApplication::platformName());
+    Array qtModules;
+    bool qtIsLocal = true;
+    for (const wchar_t* name : {L"Qt6Core.dll",L"Qt6Gui.dll",L"Qt6Widgets.dll",L"Qt6Svg.dll"}) {
+        const QString path = modulePath(name);
+        qtModules.append(path);
+        qtIsLocal = qtIsLocal && path.startsWith(appDir,Qt::CaseInsensitive);
+    }
+    check("qtLoadedFromAppFolder",qtIsLocal,qtModules);
+    check("noNetworkLibrary",modulePath(L"Qt6Network.dll").isEmpty(),modulePath(L"Qt6Network.dll"));
+    check("appIcon",!QPixmap(":/icon.png").isNull());
+    check("svgImages",!QPixmap(":/down.svg").isNull() && !QIcon(":/recipe.svg").pixmap(32,32).isNull());
+
+    int exitCode = 1;
+    {
+        WindowsEngine engine(EngineOptions{.persistState = false});
+        Desk desk(engine,false);
+        desk.setAttribute(Qt::WA_DontShowOnScreen);
+        desk.show();
+        QTimer::singleShot(1500,&app,[&] {
+            const Object state = engine.state();
+            check("outputsListed",!state["outputs"].toArray().isEmpty(),state["outputs"].toArray().size());
+            check("noRoutesLoaded",state["routes"].toArray().isEmpty(),state["routes"].toArray().size());
+            const QImage image = desk.grab().toImage();
+            QSet<QRgb> colours;
+            for (int y = 0; y < image.height(); y += 7)
+                for (int x = 0; x < image.width(); x += 7) colours.insert(image.pixel(x,y));
+            check("windowPainted",image.width() >= 840 && image.height() >= 540 && colours.size() >= 12,
+                  QString("%1x%2, %3 colours sampled").arg(image.width()).arg(image.height()).arg(colours.size()));
+            check("pictureSaved",!picture.isEmpty() && image.save(picture,"PNG"),picture);
+            app.exit(0);
+        });
+        app.exec();
+        exitCode = ok ? 0 : 1;
+    }
+    report["ok"] = ok;
+    if (!picture.isEmpty()) {
+        QFile out(picture + ".json");
+        if (!out.open(QIODevice::WriteOnly) || out.write(QJsonDocument(report).toJson()) < 0) exitCode = 1;
+    }
+    return exitCode;
+}
 } // namespace
 
 int main(int argc,char** argv) {
+    if (argc >= 3 && std::string_view(argv[1]) == "--self-test") {
+        const Apartment sta(COINIT_APARTMENTTHREADED);
+        return selfTest(argc,argv);
+    }
     Handle lock(CreateMutexW(nullptr,TRUE,L"Local\\PatchRibbonSingleInstance"));
     if (!lock) return 1;
     if (GetLastError() == ERROR_ALREADY_EXISTS) {
@@ -184,8 +259,12 @@ int main(int argc,char** argv) {
         return 0;
     }
     const Apartment sta(COINIT_APARTMENTTHREADED);
+    // Choosing the built-in style first means Qt never looks for the Windows
+    // style plugin, which the package no longer ships.
+    QApplication::setStyle("Fusion");
     QApplication app(argc,argv);
     app.setApplicationName("Patch Ribbon");
+    app.setApplicationVersion(PATCH_RIBBON_VERSION);
     applyTheme();
     WindowsEngine engine;
     Desk desk(engine);

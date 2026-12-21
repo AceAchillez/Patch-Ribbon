@@ -275,7 +275,9 @@ NSArray<NSDictionary *> *safeRoutes(NSArray<NSDictionary *> *routes, NSArray<NSD
 
 - (void)noteCableStatusChanged {
     ++_revision;
-    [self refreshInventory];
+    _graph.suspended = _cables.restartingAudio;
+    if (_graph.suspended) [self rebuildGraph];
+    else [self refreshInventory];
 }
 
 - (BOOL)isSafeMuted { return _safeMuted; }
@@ -286,6 +288,8 @@ NSArray<NSDictionary *> *safeRoutes(NSArray<NSDictionary *> *routes, NSArray<NSD
 }
 
 - (void)refreshInventory {
+    // Device queries block or come back empty while coreaudiod restarts.
+    if (_graph.suspended) return;
     NSArray *apps = [_graph applications], *inputs = [_graph endpointsForInput:YES], *outputs = [_graph endpointsForInput:NO];
     BOOL inventoryChanged = ![_apps isEqual:apps] || ![_inputs isEqual:inputs] || ![_outputs isEqual:outputs];
     if (inventoryChanged) ++_revision;

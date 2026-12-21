@@ -20,10 +20,18 @@ if (( major != 6 || minor < 11 || (minor == 11 && patch < 3) )); then
     echo "Use Qt 6.11.3 or later in the Qt 6 series for macOS (found $version)." >&2
     exit 1
 fi
+release="$(tr -d '[:space:]' < "$root/VERSION")"
+if [[ ! "$release" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]?)\.(0|[1-9][0-9]?)$ ]]; then
+    echo "VERSION must hold one major.minor.patch line (found '$release')." >&2
+    exit 1
+fi
+bundle_version=$((BASH_REMATCH[1] * 10000 + BASH_REMATCH[2] * 100 + BASH_REMATCH[3]))
 mkdir -p "$app/Contents/MacOS" "$resources" "$icons/PatchRibbon.iconset"
 
 "$qt/libexec/rcc" "$root/native/resources.qrc" -o "$icons/resources.cpp"
 cp "$root/macos/Info.plist" "$app/Contents/Info.plist"
+/usr/libexec/PlistBuddy -c "Set CFBundleShortVersionString $release" -c "Set CFBundleVersion $bundle_version" \
+    "$app/Contents/Info.plist"
 for size in 16 32 128 256 512; do
     sips -z "$size" "$size" "$root/assets/patch-ribbon-icon-512.png" \
         --out "$icons/PatchRibbon.iconset/icon_${size}x${size}.png" >/dev/null

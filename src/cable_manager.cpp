@@ -263,7 +263,6 @@ std::string parseInfDriverVersion(const std::filesystem::path& infPath) {
         if (dots == 3 && ver.size() > 2 && ver.substr(ver.size() - 2) == ".0") {
             ver.resize(ver.size() - 2);
         }
-        if (ver == "0.4.0") return "0.5.0";
         if (!ver.empty()) return ver;
     }
     return "0.5.0";

@@ -6,13 +6,13 @@
 
 <p align="center">
   <strong>Free, native desktop audio patchbay for Windows 11 and macOS.</strong><br />
-  Route individual apps, microphones, and system audio to any headphones, speakers, studio interface, or virtual audio cable — with 60 FPS hardware-style VFD metering, 6 scene snapshots, and automatic hot-plug recovery.
+  Route individual apps, microphones, and system audio to any headphones, speakers, studio interface, or virtual audio cable — with hardware-style VFD metering, 6 scene snapshots, and automatic hot-plug recovery.
 </p>
 
 <p align="center">
-  <a href="https://github.com/AceAchillez/Patch-Ribbon/releases/download/v0.5.0/PatchRibbon-0.5.0-Windows-11-Installer.exe"><strong>⬇ Download for Windows 11 (.exe)</strong></a>
+  <a href="https://github.com/AceAchillez/Patch-Ribbon/releases/download/v0.5.1/PatchRibbon-0.5.1-Windows-11-Installer.exe"><strong>⬇ Download for Windows 11 (.exe)</strong></a>
   &nbsp;·&nbsp;
-  <a href="https://github.com/AceAchillez/Patch-Ribbon/releases/download/v0.5.0/PatchRibbon-0.5.0-macOS-Apple-Silicon.dmg"><strong>⬇ Download for macOS (.dmg)</strong></a>
+  <a href="https://github.com/AceAchillez/Patch-Ribbon/releases/download/v0.5.1/PatchRibbon-0.5.1-macOS-Apple-Silicon.dmg"><strong>⬇ Download for macOS (.dmg)</strong></a>
   &nbsp;·&nbsp;
   <a href="https://github.com/AceAchillez/Patch-Ribbon/releases/latest/download/Patch-Ribbon-User-Manual.pdf"><strong>📖 5-Page User Manual (PDF)</strong></a>
   &nbsp;·&nbsp;
@@ -27,10 +27,10 @@ Pick **one** download below for your computer:
 
 | Platform | Direct Download | Details |
 |---|---|---|
-| **Windows 11** *(Recommended)* | [**PatchRibbon-0.5.0-Windows-11-Installer.exe**](https://github.com/AceAchillez/Patch-Ribbon/releases/download/v0.5.0/PatchRibbon-0.5.0-Windows-11-Installer.exe) | One-click setup for 64-bit Windows 11. No admin password or VC++ Redistributable needed. Adds **Desktop** & **Start Menu** shortcuts, includes the PDF manual, and uninstalls cleanly. |
-| **macOS 14.2+** *(Apple Silicon)* | [**PatchRibbon-0.5.0-macOS-Apple-Silicon.dmg**](https://github.com/AceAchillez/Patch-Ribbon/releases/download/v0.5.0/PatchRibbon-0.5.0-macOS-Apple-Silicon.dmg) | For **Apple Silicon** Macs on macOS 14.2 Sonoma or newer. **Apple Notarized** (includes optional built-in **Patch Ribbon Cable** HAL add-on) — open the `.dmg` and drag **Patch Ribbon** to **Applications**. |
+| **Windows 11** *(Recommended)* | [**PatchRibbon-0.5.1-Windows-11-Installer.exe**](https://github.com/AceAchillez/Patch-Ribbon/releases/download/v0.5.1/PatchRibbon-0.5.1-Windows-11-Installer.exe) | One-click setup for 64-bit Windows 11. No admin password or VC++ Redistributable needed. Adds **Desktop** & **Start Menu** shortcuts, includes the PDF manual, and uninstalls cleanly. |
+| **macOS 14.2+** *(Apple Silicon)* | [**PatchRibbon-0.5.1-macOS-Apple-Silicon.dmg**](https://github.com/AceAchillez/Patch-Ribbon/releases/download/v0.5.1/PatchRibbon-0.5.1-macOS-Apple-Silicon.dmg) | For **Apple Silicon** Macs on macOS 14.2 Sonoma or newer. **Apple Notarized** (includes optional built-in **Patch Ribbon Cable** HAL add-on) — open the `.dmg` and drag **Patch Ribbon** to **Applications**. |
 | **User Manual (PDF)** *(5 Pages)* | [**Patch-Ribbon-User-Manual.pdf**](https://github.com/AceAchillez/Patch-Ribbon/releases/latest/download/Patch-Ribbon-User-Manual.pdf) | Illustrated guide covering installation, how Patch Ribbon works, OBS/Discord virtual cables, XLR mic mono-channel fixing, and shortcuts. *(Also viewable inline at [`docs/USER-MANUAL.md`](docs/USER-MANUAL.md).)* |
-| **Windows 11 Portable** *(Optional)* | [**PatchRibbon-0.5.0-Windows-11-Portable.zip**](https://github.com/AceAchillez/Patch-Ribbon/releases/download/v0.5.0/PatchRibbon-0.5.0-Windows-11-Portable.zip) | No-install archive. Right-click → **Extract All…** and run **`PatchRibbon.exe`** (keep all extracted files and folders together). |
+| **Windows 11 Portable** *(Optional)* | [**PatchRibbon-0.5.1-Windows-11-Portable.zip**](https://github.com/AceAchillez/Patch-Ribbon/releases/download/v0.5.1/PatchRibbon-0.5.1-Windows-11-Portable.zip) | No-install archive. Right-click → **Extract All…** and run **`PatchRibbon.exe`** (keep all extracted files and folders together). |
 
 > [!IMPORTANT]
 > **New to GitHub?** Do **not** click the green **`<> Code → Download ZIP`** button at the top of this page — that only downloads uncompiled C++ source code for developers (there is no `.exe` or `.app` inside it). Always use the direct links in the table above!
@@ -42,7 +42,7 @@ Pick **one** download below for your computer:
 </p>
 
 - **Windows SmartScreen** may warn about this unsigned installer. Confirm you downloaded it from this release and compare its SHA-256 hash with `SHA256SUMS.txt` before running it.
-- **macOS Audio Permission:** Drag **`Patch Ribbon.app`** into **`Applications`** before opening. When you create your first app route, click **`Allow`** on macOS's *System Audio Recording* prompt (uses Core Audio Process Taps; no screen video is captured).
+- **macOS Audio Permission:** Drag **`Patch Ribbon.app`** into **`Applications`** before opening. When you create your first app route, click **`Allow`** on macOS's *System Audio Recording* prompt (uses Core Audio Process Taps; no screen video is captured). macOS also asks for *Microphone* access the first time you route to any device that has inputs, such as a virtual cable or an audio interface, even if you only play to it. Until you answer, the route shows **Answer the macOS microphone prompt**.
 - **Safe Mute Protection:** Saved workspaces, microphones, and System Audio routes start with **`SAFE MUTED`** lit in amber so speakers never blast unexpectedly on startup. Check your input meters, then click **`SAFE MUTED`** in the top-right corner (or press `Ctrl+Alt+Shift+M` on Windows / `Control+Option+Shift+M` on macOS) to unmute.
 - **Sending Audio into Discord, OBS, or Zoom:** Routing directly to headphones, speakers, DACs, or audio interfaces works out of the box. To send routed audio *into another application* as a virtual mic, use the optional **Patch Ribbon Cable Add-on** (click **`○ Cables`** in the top bar) — or use free [**VB-CABLE**](https://vb-audio.com/Cable/) (Windows) or [**BlackHole 2ch**](https://existential.audio/blackhole/) (macOS).
 
@@ -91,6 +91,36 @@ Switch live at any time (`Ctrl+M`) between horizontal console strips (**Simple V
 
 ---
 
+## 4. Measure the Delay of a Route
+
+Patch Ribbon ships a tool that measures how long audio takes to cross a route on your own devices. It plays quiet chirps twice a second, records where they enter and leave, and compares device timestamps.
+
+**Windows.** `patch-ribbon-latency.exe` sits beside `PatchRibbon.exe`. Quit Patch Ribbon first, or add `--external` to measure a route the running app already holds.
+
+```powershell
+.\patch-ribbon-latency.exe devices
+# An app route: chirps play on the first output and are routed to the second
+.\patch-ribbon-latency.exe app "<play output>" "<destination output>" --warmup 30 --seconds 45
+# A device route: the play output must feed the source input (a virtual cable or a wired loop)
+.\patch-ribbon-latency.exe device "<play output>" "<source input>" "<destination output>"
+```
+
+**macOS.** Build from source, then run `./macos/verify.sh latency "Patch Ribbon Cable A" "Patch Ribbon Cable B"`. It needs microphone access and two loopback devices. The baseline it subtracts crosses only the first cable, so delay inside the second cable is counted as route delay.
+
+Both tools print a summary and end with one line of JSON. They measure where the operating system mixes each device, so the figures leave out the output hardware's own delay, which is the same for every app that plays to that device.
+
+What 0.5.1 measured on the development PC, for an app route between two 48 kHz HDMI outputs:
+
+| Time after the route starts | Median delay | Range |
+|---|---|---|
+| 2 to 12 s | 88.6 ms | 87.7 to 89.2 ms |
+| 10 to 30 s | 81.6 ms | 80.1 to 83.7 ms |
+| 30 to 45 s | 73.1 ms | 72.7 to 74.5 ms |
+
+The app showed 37 to 40 ms for the same route. That figure counts Patch Ribbon's own buffers only. It leaves out the time Windows takes to hand over the captured audio, so read it as a lower bound until a later release corrects it. No macOS figure has been measured yet.
+
+---
+
 <details>
 <summary><strong>🛠 For Developers: Build from Source & Automated Audio Verification (Windows 11 & macOS)</strong></summary>
 
@@ -98,7 +128,7 @@ Switch live at any time (`Ctrl+M`) between horizontal console strips (**Simple V
 
 ### Build and run on Windows 11 x64
 
-The source tree now uses a shared native C++ interface built with Qt Widgets. The desktop builds no longer load the legacy frontend in `ui/`. The installer and portable ZIP include the Qt and Microsoft runtime libraries. See [Qt notices and source](licenses/Qt.txt).
+The source tree now uses a shared native C++ interface built with Qt Widgets. The desktop builds no longer load the legacy frontend in `ui/`. The installer and portable ZIP include the Qt and Microsoft runtime libraries. See [Qt notices and source](licenses/Qt.txt). The version number lives in the `VERSION` file at the repository root; CMake, the installer script, `macos/build.sh` and `docs/build-manual.cjs` all read it.
 
 Install CMake 3.24+, Visual Studio 2022 Build Tools (C++ workload and Windows SDK), and Qt 6.8.3 for MSVC x64 with Qt SVG. Set the SDK path to match your installation. Node.js is only needed for the optional audio verification script.
 
@@ -139,8 +169,20 @@ The `live` mode uses distinct application bundle identities. Run with `live-pid`
 ### Unit tests, console utility & automated DFT audio verification (Windows)
 
 ```powershell
+# Run every check that needs no audio hardware and makes no sound
+ctest --test-dir build -C Release --output-on-failure
+
 # Run deterministic DSP, persistence, undo, feedback-guard & JSON unit tests
 .\build\Release\patch-ribbon-unit.exe
+
+# Check the measuring tool's arithmetic against synthetic recordings
+.\build\Release\patch-ribbon-latency.exe selftest
+
+# Check a packaged folder: every imported library is present and nothing unused ships
+node tests/package-check.cjs build/Release
+
+# Start the packaged app off screen with no saved routes and save a picture and a report
+.\build\Release\PatchRibbon.exe --self-test "$PWD\build\self-test.png"
 
 # Console inspection and routing
 .\build\Release\patch-ribbon.exe outputs
@@ -159,3 +201,15 @@ node tests/verify-route.cjs "<original output ID>" "<destination output ID>" bui
 See the [Windows acceptance record](WINDOWS-FIRST-ROUTE.md), the [installed Omnibus test ledger](OMNIBUS-3.1-VERIFICATION.md), and the [Windows and macOS release checklist](HANDOFF.md#omnibus-parity-checklist-for-the-finished-release).
 
 </details>
+
+---
+
+## License
+
+Patch Ribbon is free software. You may redistribute and modify it under the terms of the [GNU General Public License, version 3](LICENSE).
+
+Copyright (C) 2026 Patch Ribbon contributors.
+
+Patch Ribbon is distributed in the hope that it will be useful, but without any warranty; without even the implied warranty of merchantability or fitness for a particular purpose. See the license for details.
+
+The releases bundle Qt under the GNU Lesser General Public License, version 3. See [Qt notices and source](licenses/Qt.txt).
