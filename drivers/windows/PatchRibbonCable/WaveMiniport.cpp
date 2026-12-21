@@ -931,7 +931,7 @@ public:
         const auto* clientAudio = reinterpret_cast<const KSDATARANGE_AUDIO*>(ClientDataRange);
         const auto* myAudio     = reinterpret_cast<const KSDATARANGE_AUDIO*>(MyDataRange);
 
-        const BOOLEAN clientWildSub = IsEqualGUIDAligned(ClientDataRange->SubFormat, KSDATAFORMAT_SUBTYPE_WILDCARD);
+        const BOOLEAN clientWildSub = IsEqualGUIDAligned(ClientDataRange->SubFormat, KSDATAFORMAT_SUBTYPE_WILDCARD) ? TRUE : FALSE;
         if (!clientWildSub && !IsEqualGUIDAligned(ClientDataRange->SubFormat, MyDataRange->SubFormat)) {
             return STATUS_NO_MATCH;
         }
@@ -969,7 +969,7 @@ public:
             return STATUS_NO_MATCH;
         }
 
-        const BOOLEAN isFloat = IsEqualGUIDAligned(MyDataRange->SubFormat, KSDATAFORMAT_SUBTYPE_IEEE_FLOAT);
+        const BOOLEAN isFloat = IsEqualGUIDAligned(MyDataRange->SubFormat, KSDATAFORMAT_SUBTYPE_IEEE_FLOAT) ? TRUE : FALSE;
         ULONG chosenBits = 32;
         if (!isFloat) {
             const ULONG minBits = (clientAudio->MinimumBitsPerSample > myAudio->MinimumBitsPerSample)
