@@ -113,20 +113,20 @@ An app route also prints where its delay comes from and what Patch Ribbon itself
 
 Both tools print a summary and end with one line of JSON. They measure where the operating system mixes each device, so the figures leave out the output hardware's own delay, which is the same for every app that plays to that device.
 
-What was measured on the development PC, for an app route between two 48 kHz HDMI outputs, over about 40 starts of the same route:
+What was measured on the development PC, for an app route between two 48 kHz HDMI outputs, over about 45 starts of the same route, six of them with the released 0.5.2 build:
 
 | Part of the delay | Typical | Range |
 |---|---|---|
-| Capture: Windows hands the app's audio to Patch Ribbon | 28 ms | 22 to 33 ms |
+| Capture: Windows hands the app's audio to Patch Ribbon | 28 ms | 21 to 33 ms |
 | Route buffer: the audio waits for the output thread | 24 ms | 18 to 29 ms |
 | Output: Patch Ribbon's output buffer (12 ms), then Windows' own playback path (21 ms) | 33 ms | steady |
-| **Whole route** | **84 ms** | **76 to 94 ms** |
+| **Whole route** | **85 ms** | **76 to 95 ms** |
 
 The delay is different each time a route starts. Windows delivers an app's audio in 10 ms packets on a timer of its own, so each start lands somewhere else inside that 10 ms, and Patch Ribbon's output thread has the same freedom against the capture. Once a route runs, its delay swings by about 2.5 ms either way over the first minute while the route trims its buffer. The capture timer also slides against the output device by about 1 ms a minute.
 
 The figure Patch Ribbon shows for a route counts all three parts. Hover it in the Signal Trace bar to see them. Up to 0.5.1 it counted Patch Ribbon's own buffers only and read 37 to 40 ms for this route, 42 to 50 ms short. Two limits remain:
 
-- **App and System Audio routes.** Windows does not say when it captured an app's audio, so the capture part is the middle of the measured range and the figure is good to about 5 ms either way. Over 33 starts it sat between 5.1 ms under and 5.6 ms over the measured delay, 2 ms off on average.
+- **App and System Audio routes.** Windows does not say when it captured an app's audio, so the capture part is the middle of the measured range and the figure is good to about 5 ms either way. Over 39 starts, six of them with the released 0.5.2 build, it sat between 5.1 ms under and 5.6 ms over the measured delay, 2 ms off on average.
 - **Input device routes and macOS.** For an input device the capture part comes from the device's own timestamps; that path has not been checked against a measurement yet. On macOS the figure still counts Patch Ribbon's buffer only, and no macOS delay has been measured yet.
 
 The 0.5.1 notes listed three runs as a delay that falls by 15 ms in the 45 seconds after a route starts. Most of that was three different starts. Within one start the delay dips by about 5 ms over the first 30 seconds and is back after 60.
