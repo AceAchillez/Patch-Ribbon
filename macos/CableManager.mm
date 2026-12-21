@@ -892,7 +892,7 @@ NSString *cleanPrivilegeError(NSString *stderrText, int exitStatus, BOOL *outWas
             quotedDestDriver];
     }
 
-    [script appendString:@"launchctl kickstart -kp system/com.apple.audio.coreaudiod\n"];
+    [script appendString:@"(/bin/launchctl kickstart -kp system/com.apple.audio.coreaudiod >/dev/null 2>&1 || /usr/bin/killall -9 coreaudiod >/dev/null 2>&1 || true)\n"];
 
     BOOL wasCanceled = NO;
     NSString *execError = [self runPrivilegedShellScript:script wasCanceled:&wasCanceled];
@@ -955,7 +955,7 @@ NSString *cleanPrivilegeError(NSString *stderrText, int exitStatus, BOOL *outWas
         @"set -eu\n"
         @"rm -rf %@\n"
         @"rm -f %@ %@\n"
-        @"launchctl kickstart -kp system/com.apple.audio.coreaudiod\n",
+        @"(/bin/launchctl kickstart -kp system/com.apple.audio.coreaudiod >/dev/null 2>&1 || /usr/bin/killall -9 coreaudiod >/dev/null 2>&1 || true)\n",
         posixSingleQuote(kInstalledDriverPath),
         posixSingleQuote(kConfigFilePath),
         posixSingleQuote([kConfigDirPath stringByAppendingPathComponent:@".cable.json.tmp"])];
