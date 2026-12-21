@@ -10,9 +10,9 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/AceAchillez/Patch-Ribbon/releases/download/v0.5.1/PatchRibbon-0.5.1-Windows-11-Installer.exe"><strong>⬇ Download for Windows 11 (.exe)</strong></a>
+  <a href="https://github.com/AceAchillez/Patch-Ribbon/releases/download/v0.5.2/PatchRibbon-0.5.2-Windows-11-Installer.exe"><strong>⬇ Download for Windows 11 (.exe)</strong></a>
   &nbsp;·&nbsp;
-  <a href="https://github.com/AceAchillez/Patch-Ribbon/releases/download/v0.5.1/PatchRibbon-0.5.1-macOS-Apple-Silicon.dmg"><strong>⬇ Download for macOS (.dmg)</strong></a>
+  <a href="https://github.com/AceAchillez/Patch-Ribbon/releases/download/v0.5.2/PatchRibbon-0.5.2-macOS-Apple-Silicon.dmg"><strong>⬇ Download for macOS (.dmg)</strong></a>
   &nbsp;·&nbsp;
   <a href="https://github.com/AceAchillez/Patch-Ribbon/releases/latest/download/Patch-Ribbon-User-Manual.pdf"><strong>📖 5-Page User Manual (PDF)</strong></a>
   &nbsp;·&nbsp;
@@ -27,10 +27,10 @@ Pick **one** download below for your computer:
 
 | Platform | Direct Download | Details |
 |---|---|---|
-| **Windows 11** *(Recommended)* | [**PatchRibbon-0.5.1-Windows-11-Installer.exe**](https://github.com/AceAchillez/Patch-Ribbon/releases/download/v0.5.1/PatchRibbon-0.5.1-Windows-11-Installer.exe) | One-click setup for 64-bit Windows 11. No admin password or VC++ Redistributable needed. Adds **Desktop** & **Start Menu** shortcuts, includes the PDF manual, and uninstalls cleanly. |
-| **macOS 14.2+** *(Apple Silicon)* | [**PatchRibbon-0.5.1-macOS-Apple-Silicon.dmg**](https://github.com/AceAchillez/Patch-Ribbon/releases/download/v0.5.1/PatchRibbon-0.5.1-macOS-Apple-Silicon.dmg) | For **Apple Silicon** Macs on macOS 14.2 Sonoma or newer. **Apple Notarized** (includes optional built-in **Patch Ribbon Cable** HAL add-on) — open the `.dmg` and drag **Patch Ribbon** to **Applications**. |
+| **Windows 11** *(Recommended)* | [**PatchRibbon-0.5.2-Windows-11-Installer.exe**](https://github.com/AceAchillez/Patch-Ribbon/releases/download/v0.5.2/PatchRibbon-0.5.2-Windows-11-Installer.exe) | One-click setup for 64-bit Windows 11. No admin password or VC++ Redistributable needed. Adds **Desktop** & **Start Menu** shortcuts, includes the PDF manual, and uninstalls cleanly. |
+| **macOS 14.2+** *(Apple Silicon)* | [**PatchRibbon-0.5.2-macOS-Apple-Silicon.dmg**](https://github.com/AceAchillez/Patch-Ribbon/releases/download/v0.5.2/PatchRibbon-0.5.2-macOS-Apple-Silicon.dmg) | For **Apple Silicon** Macs on macOS 14.2 Sonoma or newer. **Apple Notarized** (includes optional built-in **Patch Ribbon Cable** HAL add-on) — open the `.dmg` and drag **Patch Ribbon** to **Applications**. |
 | **User Manual (PDF)** *(5 Pages)* | [**Patch-Ribbon-User-Manual.pdf**](https://github.com/AceAchillez/Patch-Ribbon/releases/latest/download/Patch-Ribbon-User-Manual.pdf) | Illustrated guide covering installation, how Patch Ribbon works, OBS/Discord virtual cables, XLR mic mono-channel fixing, and shortcuts. *(Also viewable inline at [`docs/USER-MANUAL.md`](docs/USER-MANUAL.md).)* |
-| **Windows 11 Portable** *(Optional)* | [**PatchRibbon-0.5.1-Windows-11-Portable.zip**](https://github.com/AceAchillez/Patch-Ribbon/releases/download/v0.5.1/PatchRibbon-0.5.1-Windows-11-Portable.zip) | No-install archive. Right-click → **Extract All…** and run **`PatchRibbon.exe`** (keep all extracted files and folders together). |
+| **Windows 11 Portable** *(Optional)* | [**PatchRibbon-0.5.2-Windows-11-Portable.zip**](https://github.com/AceAchillez/Patch-Ribbon/releases/download/v0.5.2/PatchRibbon-0.5.2-Windows-11-Portable.zip) | No-install archive. Right-click → **Extract All…** and run **`PatchRibbon.exe`** (keep all extracted files and folders together). |
 
 > [!IMPORTANT]
 > **New to GitHub?** Do **not** click the green **`<> Code → Download ZIP`** button at the top of this page — that only downloads uncompiled C++ source code for developers (there is no `.exe` or `.app` inside it). Always use the direct links in the table above!
@@ -100,24 +100,36 @@ Patch Ribbon ships a tool that measures how long audio takes to cross a route on
 ```powershell
 .\patch-ribbon-latency.exe devices
 # An app route: chirps play on the first output and are routed to the second
-.\patch-ribbon-latency.exe app "<play output>" "<destination output>" --warmup 30 --seconds 45
+.\patch-ribbon-latency.exe app "<play output>" "<destination output>" --seconds 60
 # A device route: the play output must feed the source input (a virtual cable or a wired loop)
 .\patch-ribbon-latency.exe device "<play output>" "<source input>" "<destination output>"
+# How an output's playback clock compares with the timestamps on its mix
+.\patch-ribbon-latency.exe clock "<output>"
 ```
+
+An app route also prints where its delay comes from and what Patch Ribbon itself reports for the route at the same moments. Add `--series` for one line per chirp. Run it a few times: each start of a route lands on a slightly different delay, as explained below.
 
 **macOS.** Build from source, then run `./macos/verify.sh latency "Patch Ribbon Cable A" "Patch Ribbon Cable B"`. It needs microphone access and two loopback devices. The baseline it subtracts crosses only the first cable, so delay inside the second cable is counted as route delay.
 
 Both tools print a summary and end with one line of JSON. They measure where the operating system mixes each device, so the figures leave out the output hardware's own delay, which is the same for every app that plays to that device.
 
-What 0.5.1 measured on the development PC, for an app route between two 48 kHz HDMI outputs:
+What was measured on the development PC, for an app route between two 48 kHz HDMI outputs, over about 40 starts of the same route:
 
-| Time after the route starts | Median delay | Range |
+| Part of the delay | Typical | Range |
 |---|---|---|
-| 2 to 12 s | 88.6 ms | 87.7 to 89.2 ms |
-| 10 to 30 s | 81.6 ms | 80.1 to 83.7 ms |
-| 30 to 45 s | 73.1 ms | 72.7 to 74.5 ms |
+| Capture: Windows hands the app's audio to Patch Ribbon | 28 ms | 22 to 33 ms |
+| Route buffer: the audio waits for the output thread | 24 ms | 18 to 29 ms |
+| Output: Patch Ribbon's output buffer (12 ms), then Windows' own playback path (21 ms) | 33 ms | steady |
+| **Whole route** | **84 ms** | **76 to 94 ms** |
 
-The app showed 37 to 40 ms for the same route. That figure counts Patch Ribbon's own buffers only. It leaves out the time Windows takes to hand over the captured audio, so read it as a lower bound until a later release corrects it. No macOS figure has been measured yet.
+The delay is different each time a route starts. Windows delivers an app's audio in 10 ms packets on a timer of its own, so each start lands somewhere else inside that 10 ms, and Patch Ribbon's output thread has the same freedom against the capture. Once a route runs, its delay swings by about 2.5 ms either way over the first minute while the route trims its buffer. The capture timer also slides against the output device by about 1 ms a minute.
+
+The figure Patch Ribbon shows for a route counts all three parts. Hover it in the Signal Trace bar to see them. Up to 0.5.1 it counted Patch Ribbon's own buffers only and read 37 to 40 ms for this route, 42 to 50 ms short. Two limits remain:
+
+- **App and System Audio routes.** Windows does not say when it captured an app's audio, so the capture part is the middle of the measured range and the figure is good to about 5 ms either way. Over 33 starts it sat between 5.1 ms under and 5.6 ms over the measured delay, 2 ms off on average.
+- **Input device routes and macOS.** For an input device the capture part comes from the device's own timestamps; that path has not been checked against a measurement yet. On macOS the figure still counts Patch Ribbon's buffer only, and no macOS delay has been measured yet.
+
+The 0.5.1 notes listed three runs as a delay that falls by 15 ms in the 45 seconds after a route starts. Most of that was three different starts. Within one start the delay dips by about 5 ms over the first 30 seconds and is back after 60.
 
 ---
 

@@ -77,7 +77,10 @@ struct Fixture final : Engine {
             item["enabled"]=true;
             item["sampleRate"]=48000;
             item["bufferFrames"]=480;
-            item["latencyMs"]=12.4;
+            item["latencyMs"]=85.0;
+            item["latencyCaptureMs"]=28.0;
+            item["latencyQueueMs"]=24.0;
+            item["latencyOutputMs"]=33.0;
             item["measuredFillFrames"]=480;
             item["gainDb"]=-2.5;
             item["state"]="running";
@@ -332,6 +335,15 @@ int main(int argc,char** argv) {
         drain(150);
         check(engine.frames>0,"meters inactive");
         capture("simple");
+        {
+            QLabel* delay=nullptr;
+            for (auto l : desk.findChildren<QLabel*>())
+                if (l->text().contains("ms est")) delay=l;
+            check(delay && delay->text().startsWith("~85.0 ms est"),"selected route's delay missing from the health line");
+            const auto parts=delay->toolTip();
+            check(parts.contains("capture 28") && parts.contains("route buffer 24") && parts.contains("output 33"),
+                "delay tooltip does not list its three parts");
+        }
         for (auto picker : desk.findChildren<QComboBox*>()) {
             if (!picker->isVisible()) continue;
             for (auto peer : picker->parentWidget()->findChildren<QWidget*>(QString(),Qt::FindDirectChildrenOnly))

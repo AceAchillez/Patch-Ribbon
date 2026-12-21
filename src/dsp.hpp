@@ -76,6 +76,11 @@ public:
         return writePos.load(std::memory_order_acquire);
     }
 
+    // Consumer-only: the index, counted since the ring was made, of the next frame it will take.
+    std::size_t consumerReadPos() const {
+        return readPos.load(std::memory_order_relaxed);
+    }
+
     bool popOne(StereoFrame& out) {
         const std::size_t r = readPos.load(std::memory_order_relaxed);
         const std::size_t w = writePos.load(std::memory_order_acquire);

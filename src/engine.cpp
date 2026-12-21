@@ -74,6 +74,43 @@ bool waitForRetry(HANDLE stop, HANDLE deviceWake, DWORD ms, bool* deviceChanged 
     return !changed || WaitForSingleObject(stop, kDeviceSettleMs) != WAIT_OBJECT_0;
 }
 
+// ---- Latency bookkeeping ----
+// The audio threads note when audio changes hands, using the performance counter: a read
+// costs a few nanoseconds and never blocks. Everything else is worked out by whoever asks.
+
+inline int64_t counterNow() {
+    LARGE_INTEGER c;
+    QueryPerformanceCounter(&c);
+    return c.QuadPart;
+}
+
+const double counterHz = [] {
+    LARGE_INTEGER f;
+    QueryPerformanceFrequency(&f);
+    return static_cast<double>(f.QuadPart);
+}();
+
+inline float ticksToMs(int64_t ticks) {
+    return static_cast<float>(static_cast<double>(ticks) * 1000.0 / counterHz);
+}
+
+// The counter value at which frame `index` of a steady stream passes, given the value at
+// which its frame 0 passed (or the other way round with a negative index offset).
+inline int64_t framesToTicks(std::size_t frames, unsigned rate) {
+    return static_cast<int64_t>(std::llround(static_cast<double>(frames) * counterHz / std::max(1u, rate)));
+}
+
+constexpr int64_t noHandOver = INT64_MIN;
+
+// Windows hands an app's audio to a capturing program late, and the stamps on those packets
+// count packets rather than tell the time, so the lag cannot be read at run time. Measured
+// with tests/latency.cpp (Windows 11, app playing to an HDMI output, 36 route starts): the
+// first frame of a packet arrives 22 to 33 ms after that sound counts as played on the
+// app's own output. Each capture stream sits somewhere in that span, on a 10 ms timer of
+// its own that slides about 1 ms a minute against the output, so this is the middle of the
+// span and the route's figure is good to about 5 ms either way.
+constexpr float appCaptureLagMs = 28.0f;
+
 struct AtomicMeter {
     std::atomic<float> peakL{0.0f};
     std::atomic<float> peakR{0.0f};
@@ -226,9 +263,16 @@ struct RoutingEngine::RouteFeed {
     std::atomic<unsigned> measuredFillFrames{0};
     std::atomic<float> driftPpm{0.0f};
 
+    // Written by the capture thread with every packet: the counter value at which frame 0 of
+    // this ring would have been handed over, had the stream run steadily since. The render
+    // thread turns it into how long the frame it is about to play has waited (queueMs).
+    std::atomic<int64_t> handOverBase{noHandOver};
+    std::atomic<float> queueMs{0.0f};
+
     // DestNode audio-thread local smoothing state (NEVER touched outside single DestNode thread)
     float smoothedFaderLinear = 1.0f;
     float currentGateGain = 0.0f;
+    float smoothedQueueMs = -1.0f;
     unsigned configuredSrcRate = 0;
     unsigned configuredDstRate = 0;
 };
@@ -258,6 +302,9 @@ struct RoutingEngine::SourceNode {
     std::atomic<unsigned> streamRate{engineSampleRate};
     std::atomic<unsigned> streamChannels{2};
     std::atomic<bool> mmcssActive{false};
+    // Input devices only: how old a packet's first frame is when Windows hands it over,
+    // by the device's own stamp. Negative until a stamped packet has arrived.
+    std::atomic<float> captureMs{-1.0f};
     std::mutex reasonMutex;
     std::wstring nodeReason;
 
@@ -323,7 +370,8 @@ struct RoutingEngine::SourceNode {
 
 private:
     // Audio-thread: zero locks, zero heap allocations
-    void pushStereoToAll(const StereoFrame* frames, std::size_t count, bool discontinuity, unsigned rate) {
+    void pushStereoToAll(const StereoFrame* frames, std::size_t count, bool discontinuity, unsigned rate,
+        int64_t handedOver) {
         const FeedList* list = activeList.load(std::memory_order_acquire);
         if (!list) return;
         const uint64_t gen = list->generation;
@@ -351,6 +399,7 @@ private:
             if (!f->enabled.load(std::memory_order_relaxed) || f->retiring.load(std::memory_order_relaxed)) continue;
             f->srcStreamRate.store(rate, std::memory_order_relaxed);
             if (discontinuity) f->discontinuities.fetch_add(1, std::memory_order_relaxed);
+            f->handOverBase.store(handedOver - framesToTicks(f->ring.producerWritePos(), rate), std::memory_order_relaxed);
             f->ring.push(frames, count, f->overruns);
             f->inputMeter.report(pL, pR, rmsL, rmsR);
         }
@@ -359,7 +408,7 @@ private:
 
     // Audio-thread for multichannel hardware capture: per-feed channel selection without allocations
     void pushInterleavedToAll(const float* data, std::size_t count, unsigned devChannels,
-        bool silent, bool discontinuity, unsigned rate, std::vector<StereoFrame>& scratch) {
+        bool silent, bool discontinuity, unsigned rate, std::vector<StereoFrame>& scratch, int64_t handedOver) {
         const FeedList* list = activeList.load(std::memory_order_acquire);
         if (!list) return;
         const uint64_t gen = list->generation;
@@ -370,6 +419,7 @@ private:
             if (!f->enabled.load(std::memory_order_relaxed) || f->retiring.load(std::memory_order_relaxed)) continue;
             f->srcStreamRate.store(rate, std::memory_order_relaxed);
             if (discontinuity) f->discontinuities.fetch_add(1, std::memory_order_relaxed);
+            f->handOverBase.store(handedOver - framesToTicks(f->ring.producerWritePos(), rate), std::memory_order_relaxed);
 
             if (silent || !data || safeCount == 0) {
                 f->ring.push(nullptr, safeCount, f->overruns);
@@ -576,6 +626,7 @@ private:
                 ackedGen.store(l->generation, std::memory_order_release);
             }
 
+            const int64_t handedOver = counterNow();
             for (unsigned pkt = 0; pkt < 32; ++pkt) {
                 UINT32 frames = 0;
                 check(capture->GetNextPacketSize(&frames), L"Read capture packet size");
@@ -585,9 +636,9 @@ private:
                 check(capture->GetBuffer(&data, &frames, &flags, nullptr, nullptr), L"Read capture samples");
                 const bool disc = (flags & AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY) != 0;
                 if (flags & AUDCLNT_BUFFERFLAGS_SILENT) {
-                    pushStereoToAll(nullptr, frames, disc, engineSampleRate);
+                    pushStereoToAll(nullptr, frames, disc, engineSampleRate, handedOver);
                 } else if (fmt == LoopbackFormat::Float32) {
-                    pushStereoToAll(reinterpret_cast<const StereoFrame*>(data), frames, disc, engineSampleRate);
+                    pushStereoToAll(reinterpret_cast<const StereoFrame*>(data), frames, disc, engineSampleRate, handedOver);
                 } else if (fmt == LoopbackFormat::Pcm32) {
                     const std::size_t n = std::min<std::size_t>(frames, scratch.size());
                     const auto* pcm = reinterpret_cast<const std::int32_t*>(data);
@@ -597,14 +648,14 @@ private:
                             static_cast<float>(static_cast<double>(pcm[i * 2 + 1]) * (1.0 / 2147483648.0))
                         };
                     }
-                    pushStereoToAll(scratch.data(), n, disc, engineSampleRate);
+                    pushStereoToAll(scratch.data(), n, disc, engineSampleRate, handedOver);
                 } else {
                     const std::size_t n = std::min<std::size_t>(frames, scratch.size());
                     const auto* pcm = reinterpret_cast<const std::int16_t*>(data);
                     for (std::size_t i = 0; i < n; ++i) {
                         scratch[i] = {pcm[i * 2] / 32768.0f, pcm[i * 2 + 1] / 32768.0f};
                     }
-                    pushStereoToAll(scratch.data(), n, disc, engineSampleRate);
+                    pushStereoToAll(scratch.data(), n, disc, engineSampleRate, handedOver);
                 }
                 check(capture->ReleaseBuffer(frames), L"Release capture packet");
             }
@@ -633,6 +684,8 @@ private:
                 streamRate.store(cap.rate, std::memory_order_relaxed);
                 streamChannels.store(cap.channels, std::memory_order_relaxed);
                 cap.start();
+                double captureAgeMs = -1000.0; // smoothed; below -500 means no stamped packet yet
+                captureMs.store(-1.0f, std::memory_order_relaxed);
                 backoffMs = 400;
                 lastDeviceEventGen.store(globalDeviceEventGen.load(std::memory_order_acquire), std::memory_order_relaxed);
                 setNodeStatus(RouteState::Running, L"Capturing hardware input");
@@ -653,15 +706,28 @@ private:
                         if (!isEndpointActive(enumerator.Get(), captureEndpointId)) break;
                     }
 
+                    const int64_t handedOver = counterNow();
                     for (unsigned pkt = 0; pkt < 32; ++pkt) {
                         UINT32 frames = 0;
                         check(cap.capture->GetNextPacketSize(&frames), L"Read capture packet size");
                         if (!frames) break;
                         BYTE* data = nullptr;
                         DWORD flags = 0;
-                        check(cap.capture->GetBuffer(&data, &frames, &flags, nullptr, nullptr), L"Read capture samples");
+                        // stamp: the counter, in 100 ns units, when the device took the packet's first frame
+                        UINT64 devicePosition = 0, stamp = 0;
+                        check(cap.capture->GetBuffer(&data, &frames, &flags, &devicePosition, &stamp), L"Read capture samples");
                         const bool disc = (flags & AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY) != 0;
                         const bool silent = (flags & AUDCLNT_BUFFERFLAGS_SILENT) != 0;
+                        if (stamp && !(flags & AUDCLNT_BUFFERFLAGS_TIMESTAMP_ERROR)) {
+                            // Age of the packet's first frame as it is handed over: the frame the
+                            // ring's own bookkeeping is anchored on.
+                            const double ageMs = (static_cast<double>(handedOver) / counterHz * 1e7 -
+                                static_cast<double>(stamp)) * 1e-4;
+                            if (ageMs > -100.0 && ageMs < 1000.0) {
+                                captureAgeMs = captureAgeMs < -500.0 ? ageMs : captureAgeMs + 0.05 * (ageMs - captureAgeMs);
+                                captureMs.store(static_cast<float>(std::max(0.0, captureAgeMs)), std::memory_order_relaxed);
+                            }
+                        }
                         const float* floatData = nullptr;
                         const std::size_t safeFrames = std::min<std::size_t>(frames, scratch.size());
                         if (!silent && data && safeFrames > 0) {
@@ -673,7 +739,7 @@ private:
                             }
                         }
                         pushInterleavedToAll(floatData, safeFrames, cap.channels,
-                            silent, disc, cap.rate, scratch);
+                            silent, disc, cap.rate, scratch, handedOver);
                         check(cap.capture->ReleaseBuffer(frames), L"Release capture packet");
                     }
                 }
@@ -713,6 +779,9 @@ struct RoutingEngine::DestNode {
     std::atomic<unsigned> streamChannels{2};
     std::atomic<unsigned> bufferFrames{0};
     std::atomic<float> streamLatencyMs{0.0f};
+    // How long audio written now waits before Windows counts it as played: the output buffer
+    // plus what Windows and the device add. From the stream's own clock when it has one.
+    std::atomic<float> outputMs{0.0f};
     std::atomic<bool> mmcssActive{false};
     std::mutex reasonMutex;
     std::wstring nodeReason;
@@ -820,8 +889,14 @@ private:
                     streamChannels.store(outCh, std::memory_order_relaxed);
                     bufferFrames.store(renderer.bufferFrames, std::memory_order_relaxed);
                     streamLatencyMs.store(static_cast<float>(renderer.streamLatency) / 10000.0f, std::memory_order_relaxed);
+                    // Until the stream's clock has been read: the buffer, kept full, and what Windows declares.
+                    outputMs.store(static_cast<float>(renderer.bufferFrames) * 1000.0f / static_cast<float>(outRate) +
+                        static_cast<float>(renderer.streamLatency) / 10000.0f, std::memory_order_relaxed);
 
                     renderer.start();
+                    uint64_t written = renderer.bufferFrames; // start() primes the buffer with silence
+                    unsigned turns = 0;
+                    double outputSmoothedMs = -1.0;
                     backoffMs = 400;
                     lastDeviceEventGen.store(globalDeviceEventGen.load(std::memory_order_acquire), std::memory_order_relaxed);
                     setNodeStatus(RouteState::Running, L"Routing to " + endpointName);
@@ -848,6 +923,7 @@ private:
                             if (list) ackedGen.store(list->generation, std::memory_order_release);
                             continue;
                         }
+                        const int64_t now = counterNow();
 
                         // Bound chunk size when downsampling high-rate streams (88.2/96/176.4/192 kHz)
                         // so source-domain minNeeded never exceeds ring prefill capacity.
@@ -903,9 +979,21 @@ private:
                             const float targetGate = (!active || chBad || globalMute || routeMuted || (soloActive && !routeSolo))
                                 ? 0.0f : 1.0f;
                             const bool closed = targetGate == 0 && f->currentGateGain == 0;
+                            const int64_t handOverBase = f->handOverBase.load(std::memory_order_relaxed);
+                            const std::size_t readAt = f->ring.consumerReadPos();
                             const auto pullRes = (active || (retiring && f->currentGateGain > 0.0001f))
                                 ? f->resampler.pull(f->ring, closed ? nullptr : routeScratch.data(), nFrames, f->underruns, f->hardResets)
                                 : AdaptiveResampler::PullResult{};
+
+                            if (!pullRes.hasAudio) {
+                                f->smoothedQueueMs = -1.0f;
+                            } else if (handOverBase != noHandOver) {
+                                // How long the frame now leaving the ring has waited since Windows handed it over.
+                                const float waited = ticksToMs(now - handOverBase - framesToTicks(readAt, sRate));
+                                f->smoothedQueueMs = f->smoothedQueueMs < 0.0f ? waited
+                                    : f->smoothedQueueMs + 0.1f * (waited - f->smoothedQueueMs);
+                                f->queueMs.store(f->smoothedQueueMs, std::memory_order_relaxed);
+                            }
 
                             f->sourceStarved.store(pullRes.isStarved, std::memory_order_relaxed);
                             f->measuredFillFrames.store(static_cast<unsigned>(pullRes.measuredFill), std::memory_order_relaxed);
@@ -1026,6 +1114,27 @@ private:
                                 static_cast<float>(std::sqrt(mSqL / nFrames)),
                                 static_cast<float>(std::sqrt(mSqR / nFrames)));
                         }
+
+                        // A few times a second, ask the stream's clock how long the first frame of
+                        // this chunk waits before it counts as played: that is the frame the ring
+                        // figures above are for. The clock says when it took its reading, so the
+                        // answer is as of this turn's start however long the mixing took.
+                        if (renderer.clock && (++turns & 7u) == 0) {
+                            UINT64 position = 0, clockAt = 0;
+                            if (SUCCEEDED(renderer.clock->GetPosition(&position, &clockAt))) {
+                                const double played = static_cast<double>(position) * outRate /
+                                    static_cast<double>(renderer.clockFrequency);
+                                double sinceWakeMs = (static_cast<double>(clockAt) * 1e-7 - static_cast<double>(now) / counterHz) * 1000.0;
+                                if (!(sinceWakeMs > -100.0 && sinceWakeMs < 100.0)) sinceWakeMs = 0.0;
+                                const double waitMs = (static_cast<double>(written) - played) * 1000.0 / outRate + sinceWakeMs;
+                                if (waitMs >= 0.0 && waitMs < 2000.0) {
+                                    outputSmoothedMs = outputSmoothedMs < 0.0 ? waitMs
+                                        : outputSmoothedMs + 0.2 * (waitMs - outputSmoothedMs);
+                                    outputMs.store(static_cast<float>(outputSmoothedMs), std::memory_order_relaxed);
+                                }
+                            }
+                        }
+                        written += nFrames;
 
                         ackedGen.store(list->generation, std::memory_order_release);
                     }
@@ -2019,9 +2128,33 @@ Json RoutingEngine::getFullStateJson() {
         const bool chBad = e.feed && e.feed->channelUnavailable.load(std::memory_order_relaxed);
         const bool starved = e.feed && e.feed->sourceStarved.load(std::memory_order_relaxed);
         const unsigned fillFrames = e.feed ? e.feed->measuredFillFrames.load(std::memory_order_relaxed) : 0;
-        const float estLatMs = sr > 0
-            ? (static_cast<float>(fillFrames + buf) * 1000.0f / static_cast<float>(sr)) + streamLatMs
-            : 0.0f;
+
+        // The route's delay in three parts. Each counts a frame as handed over that much after
+        // the first frame of its packet, as if the stream arrived steadily, so the three add up
+        // for any frame:
+        //   capture  from the sound at its source until Windows hands it to the capture thread
+        //   queue    waiting in the route's ring until the render thread takes it
+        //   output   from there until Windows counts it as played on the destination
+        // For an app or system source the first part is a measured constant; see appCaptureLagMs.
+        float captureLagMs = 0.0f, queueLagMs = 0.0f, outputLagMs = 0.0f;
+        if (snIt != sourceNodes.end()) {
+            captureLagMs = e.config.sourceKind == SourceKind::CaptureDevice
+                ? std::max(0.0f, snIt->second->captureMs.load(std::memory_order_relaxed))
+                : appCaptureLagMs;
+        }
+        if (dnIt != destNodes.end()) outputLagMs = dnIt->second->outputMs.load(std::memory_order_relaxed);
+        if (e.feed) {
+            const unsigned srcRate = std::max(1u, e.feed->srcStreamRate.load(std::memory_order_relaxed));
+            queueLagMs = e.feed->queueMs.load(std::memory_order_relaxed);
+            // The resampler's filter is centred half its length behind the read cursor.
+            if (queueLagMs > 0.0f) queueLagMs += (AdaptiveResampler::kHalf + 0.5f) * 1000.0f / static_cast<float>(srcRate);
+        }
+        // Before any audio has passed, fall back to the sizes of the two buffers.
+        if (queueLagMs <= 0.0f && sr > 0) {
+            queueLagMs = static_cast<float>(fillFrames) * 1000.0f / static_cast<float>(sr);
+            outputLagMs = static_cast<float>(buf) * 1000.0f / static_cast<float>(sr) + streamLatMs;
+        }
+        const float estLatMs = captureLagMs + queueLagMs + outputLagMs;
 
         RouteState effective = RouteState::Idle;
         std::wstring reason;
@@ -2063,6 +2196,9 @@ Json RoutingEngine::getFullStateJson() {
         r["bufferFrames"] = buf;
         r["measuredFillFrames"] = fillFrames;
         r["latencyMs"] = estLatMs;
+        r["latencyCaptureMs"] = captureLagMs;
+        r["latencyQueueMs"] = queueLagMs;
+        r["latencyOutputMs"] = outputLagMs;
         r["underruns"] = e.feed ? e.feed->underruns.load(std::memory_order_relaxed) : 0u;
         r["overruns"] = e.feed ? e.feed->overruns.load(std::memory_order_relaxed) : 0u;
         r["hardResets"] = e.feed ? e.feed->hardResets.load(std::memory_order_relaxed) : 0u;

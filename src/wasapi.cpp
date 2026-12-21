@@ -1122,6 +1122,12 @@ Renderer::Renderer(IMMDevice* device, unsigned requestedRate, REFERENCE_TIME dur
     check(client->GetBufferSize(&bufferFrames), L"Read output buffer size");
     client->GetStreamLatency(&streamLatency);
     check(client->GetService(IID_PPV_ARGS(&render)), L"Get output buffer service");
+    // Optional: tells how far playback is behind what has been written.
+    if (FAILED(client->GetService(IID_PPV_ARGS(&clock))) || FAILED(clock->GetFrequency(&clockFrequency)) ||
+        !clockFrequency) {
+        clock.Reset();
+        clockFrequency = 0;
+    }
 }
 
 Renderer::~Renderer() {

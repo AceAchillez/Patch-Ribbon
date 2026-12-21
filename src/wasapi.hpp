@@ -178,6 +178,8 @@ public:
     Handle event = makeEvent();
     ComPtr<IAudioClient> client;
     ComPtr<IAudioRenderClient> render;
+    ComPtr<IAudioClock> clock;   // null when the endpoint offers none
+    UINT64 clockFrequency = 0;   // units of clock position per second
     UINT32 bufferFrames = 0;
     DWORD mixRate = 0;
     unsigned renderRate = sampleRate;

@@ -376,6 +376,21 @@ void Desk::render() {
     QString service=mac ? "Core Audio" : flag(state,"mmcssActive") ? "MMCSS" : "Standby";
     QString info="Signal Trace · Select or create a route to inspect source, engine and output health.";
     health->setText(service+" · "+QString::number(routes.size())+" routes");
+    QString delayParts;
+    if (r.contains("latencyQueueMs")) {
+        const auto ms=[&](const char* key) { return QString::number(qRound(r[key].toDouble())); };
+        const bool device=str(r,"sourceKind")=="capture";
+        delayParts=QString("Delay ~%1 ms = capture %2 + route buffer %3 + output %4.\n%5")
+            .arg(ms("latencyMs"),ms("latencyCaptureMs"),ms("latencyQueueMs"),ms("latencyOutputMs"),
+                device ? "Measured from when the input device took the sound to when Windows counts it as played."
+                       : "Measured from when the sound plays on the app's own output to when Windows counts it as played here.\n"
+                         "Windows does not say when it captured an app, so allow about 5 ms either way.");
+    }
+    else if (!r.isEmpty()) {
+        delayParts=mac ? "On macOS this figure is the audio waiting in Patch Ribbon's own buffer.\n"
+                         "The time Core Audio takes to capture and to play it is not counted yet." : "";
+    }
+    health->setToolTip(delayParts);
     if (!r.isEmpty()) {
         auto pid=num(r,"sourcePid");
         info=QString("∿   %1%2   ›   %3 · Q %4f · %5 ppm   ›   %6 (Ch %7)").arg(str(r,"sourceName"),
