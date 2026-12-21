@@ -12,6 +12,8 @@
 #include <algorithm>
 #include <atomic>
 #include <cerrno>
+#include <cmath>
+#include <cstring>
 #include <cwchar>
 #include <cwctype>
 #include <limits>
@@ -22,6 +24,11 @@ namespace {
 constexpr PROPERTYKEY kPkeyAudioEngineDeviceFormat = {
     {0xf19f064d, 0x082c, 0x4e27, {0xbc, 0x73, 0x68, 0x82, 0xa1, 0xbb, 0x8e, 0x4c}},
     0
+};
+
+constexpr PROPERTYKEY kPkeyAudioEngineOemFormat = {
+    {0xe4870e26, 0x3cc5, 0x4cd2, {0xba, 0x46, 0xca, 0x0a, 0x9a, 0x70, 0xed, 0x04}},
+    3
 };
 
 std::wstring toLowerWide(std::wstring_view s) {
@@ -153,6 +160,18 @@ DWORD extractChannelMask(const WAVEFORMATEX& format) {
     if (format.nChannels == 1) return SPEAKER_FRONT_CENTER;
     if (format.nChannels == 2) return SPEAKER_FRONT_LEFT | SPEAKER_FRONT_RIGHT;
     return 0;
+}
+
+DWORD fallbackChannelMask(WORD channels) {
+    switch (channels) {
+    case 1: return SPEAKER_FRONT_CENTER;
+    case 2: return SPEAKER_FRONT_LEFT | SPEAKER_FRONT_RIGHT;
+    case 4: return KSAUDIO_SPEAKER_QUAD;
+    case 6: return KSAUDIO_SPEAKER_5POINT1_SURROUND;
+    case 8: return KSAUDIO_SPEAKER_7POINT1_SURROUND;
+    default:
+        return (channels > 0 && channels <= 18) ? ((1u << channels) - 1u) : 0u;
+    }
 }
 
 class Activation final : public Microsoft::WRL::RuntimeClass<
@@ -310,15 +329,237 @@ bool isFloatFormat(const WAVEFORMATEX& format) {
     return false;
 }
 
+WaveFormatInfo classifyWaveFormat(const WAVEFORMATEX& format, std::size_t formatBytes) {
+    WaveFormatInfo info{};
+    info.channels = format.nChannels;
+    info.sampleRate = format.nSamplesPerSec;
+    info.containerBits = format.wBitsPerSample;
+    info.validBits = format.wBitsPerSample;
+    info.blockAlign = format.nBlockAlign;
+
+    bool isIeeeFloat = (format.wFormatTag == WAVE_FORMAT_IEEE_FLOAT);
+    bool isPcm = (format.wFormatTag == WAVE_FORMAT_PCM);
+
+    if (format.wFormatTag == WAVE_FORMAT_EXTENSIBLE &&
+        format.cbSize >= (sizeof(WAVEFORMATEXTENSIBLE) - sizeof(WAVEFORMATEX)) &&
+        formatBytes >= sizeof(WAVEFORMATEXTENSIBLE)) {
+        const auto& ext = reinterpret_cast<const WAVEFORMATEXTENSIBLE&>(format);
+        if (ext.Samples.wValidBitsPerSample > 0 && ext.Samples.wValidBitsPerSample <= format.wBitsPerSample) {
+            info.validBits = ext.Samples.wValidBitsPerSample;
+        }
+        if (ext.SubFormat == KSDATAFORMAT_SUBTYPE_IEEE_FLOAT) {
+            isIeeeFloat = true;
+        } else if (ext.SubFormat == KSDATAFORMAT_SUBTYPE_PCM) {
+            isPcm = true;
+        }
+    }
+
+    if (isIeeeFloat && format.wBitsPerSample == 32) {
+        info.kind = PcmSampleKind::Float32;
+        info.isFloat = true;
+        info.validBits = 32;
+    } else if (isPcm) {
+        if (format.wBitsPerSample == 16) {
+            info.kind = PcmSampleKind::Pcm16;
+        } else if (format.wBitsPerSample == 24) {
+            info.kind = PcmSampleKind::Pcm24Packed;
+        } else if (format.wBitsPerSample == 32) {
+            info.kind = (info.validBits > 0 && info.validBits <= 24)
+                ? PcmSampleKind::Pcm24In32
+                : PcmSampleKind::Pcm32;
+        } else if (format.wBitsPerSample == 8) {
+            info.kind = PcmSampleKind::Pcm8;
+        }
+    }
+    return info;
+}
+
+void decodePcmToFloat(PcmSampleKind kind, const BYTE* src, std::size_t frames,
+    unsigned channels, unsigned blockAlign, float* dst) {
+    if (!dst || frames == 0 || channels == 0) return;
+    const std::size_t total = frames * channels;
+    if (!src) {
+        std::fill_n(dst, total, 0.0f);
+        return;
+    }
+
+    unsigned sampleBytes = 4;
+    switch (kind) {
+    case PcmSampleKind::Pcm8: sampleBytes = 1; break;
+    case PcmSampleKind::Pcm16: sampleBytes = 2; break;
+    case PcmSampleKind::Pcm24Packed: sampleBytes = 3; break;
+    case PcmSampleKind::Float32:
+    case PcmSampleKind::Pcm24In32:
+    case PcmSampleKind::Pcm32: sampleBytes = 4; break;
+    default:
+        std::fill_n(dst, total, 0.0f);
+        return;
+    }
+
+    const unsigned stride = std::max<unsigned>(blockAlign, channels * sampleBytes);
+    for (std::size_t f = 0; f < frames; ++f) {
+        const BYTE* framePtr = src + f * stride;
+        float* outFrame = dst + f * channels;
+        for (unsigned c = 0; c < channels; ++c) {
+            const BYTE* p = framePtr + c * sampleBytes;
+            switch (kind) {
+            case PcmSampleKind::Float32: {
+                float v = 0.0f;
+                std::memcpy(&v, p, sizeof(float));
+                outFrame[c] = std::isfinite(v) ? v : 0.0f;
+                break;
+            }
+            case PcmSampleKind::Pcm16: {
+                std::int16_t s16 = 0;
+                std::memcpy(&s16, p, sizeof(std::int16_t));
+                outFrame[c] = static_cast<float>(s16) * (1.0f / 32768.0f);
+                break;
+            }
+            case PcmSampleKind::Pcm24Packed: {
+                const std::uint32_t u = static_cast<std::uint32_t>(p[0]) |
+                    (static_cast<std::uint32_t>(p[1]) << 8) |
+                    (static_cast<std::uint32_t>(p[2]) << 16);
+                const std::int32_t s24 = (u & 0x800000u)
+                    ? static_cast<std::int32_t>(u | 0xFF000000u)
+                    : static_cast<std::int32_t>(u);
+                outFrame[c] = static_cast<float>(s24) * (1.0f / 8388608.0f);
+                break;
+            }
+            case PcmSampleKind::Pcm24In32: {
+                std::int32_t s32 = 0;
+                std::memcpy(&s32, p, sizeof(std::int32_t));
+                s32 &= ~static_cast<std::int32_t>(0xFF);
+                outFrame[c] = static_cast<float>(static_cast<double>(s32) * (1.0 / 2147483648.0));
+                break;
+            }
+            case PcmSampleKind::Pcm32: {
+                std::int32_t s32 = 0;
+                std::memcpy(&s32, p, sizeof(std::int32_t));
+                outFrame[c] = static_cast<float>(static_cast<double>(s32) * (1.0 / 2147483648.0));
+                break;
+            }
+            case PcmSampleKind::Pcm8: {
+                outFrame[c] = (static_cast<int>(p[0]) - 128) * (1.0f / 128.0f);
+                break;
+            }
+            default:
+                outFrame[c] = 0.0f;
+                break;
+            }
+        }
+    }
+}
+
+void encodeFloatToPcm(PcmSampleKind kind, const float* src, std::size_t frames,
+    unsigned channels, unsigned blockAlign, BYTE* dst) {
+    if (!dst || frames == 0 || channels == 0) return;
+    unsigned sampleBytes = 4;
+    switch (kind) {
+    case PcmSampleKind::Pcm8: sampleBytes = 1; break;
+    case PcmSampleKind::Pcm16: sampleBytes = 2; break;
+    case PcmSampleKind::Pcm24Packed: sampleBytes = 3; break;
+    case PcmSampleKind::Float32:
+    case PcmSampleKind::Pcm24In32:
+    case PcmSampleKind::Pcm32: sampleBytes = 4; break;
+    default: return;
+    }
+
+    const unsigned stride = std::max<unsigned>(blockAlign, channels * sampleBytes);
+    if (kind == PcmSampleKind::Float32 && stride == channels * sizeof(float)) {
+        if (src) {
+            float* outF = reinterpret_cast<float*>(dst);
+            const std::size_t count = frames * channels;
+            for (std::size_t i = 0; i < count; ++i) {
+                outF[i] = std::isfinite(src[i]) ? src[i] : 0.0f;
+            }
+        } else {
+            std::memset(dst, 0, frames * stride);
+        }
+        return;
+    }
+
+    std::memset(dst, 0, frames * stride);
+    if (!src) {
+        if (kind == PcmSampleKind::Pcm8) {
+            std::memset(dst, 128, frames * stride);
+        }
+        return;
+    }
+
+    for (std::size_t f = 0; f < frames; ++f) {
+        BYTE* framePtr = dst + f * stride;
+        const float* inFrame = src + f * channels;
+        for (unsigned c = 0; c < channels; ++c) {
+            const float rawVal = std::isfinite(inFrame[c]) ? inFrame[c] : 0.0f;
+            const float clamped = std::clamp(rawVal, -1.0f, 1.0f);
+            BYTE* p = framePtr + c * sampleBytes;
+            switch (kind) {
+            case PcmSampleKind::Float32: {
+                std::memcpy(p, &clamped, sizeof(float));
+                break;
+            }
+            case PcmSampleKind::Pcm16: {
+                const std::int32_t q = std::clamp<std::int32_t>(
+                    static_cast<std::int32_t>(std::lrintf(clamped * 32767.0f)), -32768, 32767);
+                const std::int16_t s16 = static_cast<std::int16_t>(q);
+                std::memcpy(p, &s16, sizeof(std::int16_t));
+                break;
+            }
+            case PcmSampleKind::Pcm24Packed: {
+                const std::int32_t q = std::clamp<std::int32_t>(
+                    static_cast<std::int32_t>(std::lrintf(clamped * 8388607.0f)), -8388608, 8388607);
+                const std::uint32_t u = static_cast<std::uint32_t>(q);
+                p[0] = static_cast<BYTE>(u & 0xFFu);
+                p[1] = static_cast<BYTE>((u >> 8) & 0xFFu);
+                p[2] = static_cast<BYTE>((u >> 16) & 0xFFu);
+                break;
+            }
+            case PcmSampleKind::Pcm24In32: {
+                const std::int32_t q24 = std::clamp<std::int32_t>(
+                    static_cast<std::int32_t>(std::lrintf(clamped * 8388607.0f)), -8388608, 8388607);
+                const std::int32_t s32 = static_cast<std::int32_t>(static_cast<std::uint32_t>(q24) << 8);
+                std::memcpy(p, &s32, sizeof(std::int32_t));
+                break;
+            }
+            case PcmSampleKind::Pcm32: {
+                const double d = static_cast<double>(clamped);
+                const std::int64_t q = std::clamp<std::int64_t>(
+                    std::llround(d * 2147483647.0), -2147483648LL, 2147483647LL);
+                const std::int32_t s32 = static_cast<std::int32_t>(q);
+                std::memcpy(p, &s32, sizeof(std::int32_t));
+                break;
+            }
+            case PcmSampleKind::Pcm8: {
+                const int q = std::clamp<int>(static_cast<int>(std::lrintf(clamped * 127.0f)) + 128, 0, 255);
+                p[0] = static_cast<BYTE>(q);
+                break;
+            }
+            default:
+                break;
+            }
+        }
+    }
+}
+
+bool isPatchRibbonCableName(std::wstring_view name) {
+    return containsIgnoreCase(name, L"patch ribbon cable") ||
+        containsIgnoreCase(name, L"patch ribbon virtual audio cable");
+}
+
 bool isVirtualEndpointName(std::wstring_view name) {
-    return containsIgnoreCase(name, L"vb-audio") ||
+    return isPatchRibbonCableName(name) ||
+        containsIgnoreCase(name, L"vb-audio") ||
         containsIgnoreCase(name, L"vb-cable") ||
         containsIgnoreCase(name, L"cable in") ||
         containsIgnoreCase(name, L"cable out") ||
         containsIgnoreCase(name, L"voicemeeter") ||
         containsIgnoreCase(name, L"virtual") ||
         containsIgnoreCase(name, L"omnibus") ||
-        containsIgnoreCase(name, L"loopback");
+        containsIgnoreCase(name, L"loopback") ||
+        containsIgnoreCase(name, L"blackhole") ||
+        containsIgnoreCase(name, L"sonar") ||
+        containsIgnoreCase(name, L"shure virtual") ||
+        containsIgnoreCase(name, L"steam streaming");
 }
 
 Apartment::Apartment(DWORD coinit) {
@@ -377,15 +618,26 @@ Endpoint readEndpoint(IMMDevice* device, bool isCapture, const std::wstring& def
             endpoint.name = property.pwszVal;
         }
         PropVariantClear(&property);
-        PROPVARIANT fmtProp{};
-        if (SUCCEEDED(properties->GetValue(kPkeyAudioEngineDeviceFormat, &fmtProp)) &&
-            fmtProp.vt == VT_BLOB && fmtProp.blob.cbSize >= sizeof(WAVEFORMATEX) && fmtProp.blob.pBlobData) {
-            const auto* wf = reinterpret_cast<const WAVEFORMATEX*>(fmtProp.blob.pBlobData);
-            if (wf->nChannels > 0) endpoint.channels = wf->nChannels;
-            if (wf->nSamplesPerSec > 0) endpoint.sampleRate = wf->nSamplesPerSec;
+        auto applyFormatBlob = [&](const PROPERTYKEY& key) -> bool {
+            PROPVARIANT fmtProp{};
+            const bool ok = SUCCEEDED(properties->GetValue(key, &fmtProp)) &&
+                fmtProp.vt == VT_BLOB && fmtProp.blob.cbSize >= sizeof(WAVEFORMATEX) && fmtProp.blob.pBlobData;
+            if (ok) {
+                const auto* wf = reinterpret_cast<const WAVEFORMATEX*>(fmtProp.blob.pBlobData);
+                const auto info = classifyWaveFormat(*wf, fmtProp.blob.cbSize);
+                if (wf->nChannels > 0) endpoint.channels = wf->nChannels;
+                if (wf->nSamplesPerSec > 0) endpoint.sampleRate = wf->nSamplesPerSec;
+                if (info.validBits > 0) endpoint.bitDepth = info.validBits;
+                endpoint.isFloat = info.isFloat;
+            }
+            PropVariantClear(&fmtProp);
+            return ok;
+        };
+        if (!applyFormatBlob(kPkeyAudioEngineDeviceFormat)) {
+            applyFormatBlob(kPkeyAudioEngineOemFormat);
         }
-        PropVariantClear(&fmtProp);
     }
+    endpoint.isPatchRibbonCable = isPatchRibbonCableName(endpoint.name);
     endpoint.isVirtual = isVirtualEndpointName(endpoint.name);
     return endpoint;
 }
@@ -781,6 +1033,7 @@ DeviceNotifier::~DeviceNotifier() {
 Renderer::Renderer(IMMDevice* device, unsigned requestedRate, REFERENCE_TIME duration, bool allowMultichannel)
     : client(endpointClient(device)), renderRate(requestedRate) {
     const auto mix = getMixFormat(client.Get());
+    const auto mixInfo = classifyWaveFormat(*mix, sizeof(WAVEFORMATEX) + mix->cbSize);
     mixRate = mix->nSamplesPerSec;
 
     if (allowMultichannel) {
@@ -792,6 +1045,9 @@ Renderer::Renderer(IMMDevice* device, unsigned requestedRate, REFERENCE_TIME dur
             // Bit-transparent path: device already runs at requested 48 kHz IEEE float
             renderRate = mix->nSamplesPerSec;
             renderChannels = ch;
+            renderBitDepth = 32;
+            bytesPerFrame = mix->nBlockAlign;
+            sampleKind = PcmSampleKind::Float32;
             hr = client->Initialize(AUDCLNT_SHAREMODE_SHARED,
                 AUDCLNT_STREAMFLAGS_EVENTCALLBACK | AUDCLNT_STREAMFLAGS_NOPERSIST,
                 duration, 0, mix.get(), nullptr);
@@ -801,16 +1057,47 @@ Renderer::Renderer(IMMDevice* device, unsigned requestedRate, REFERENCE_TIME dur
             WAVEFORMATEXTENSIBLE ext = makeExtensibleFloat(ch, requestedRate, mask);
             renderRate = requestedRate;
             renderChannels = ch;
+            renderBitDepth = 32;
+            bytesPerFrame = ext.Format.nBlockAlign;
+            sampleKind = PcmSampleKind::Float32;
             hr = client->Initialize(AUDCLNT_SHAREMODE_SHARED,
                 AUDCLNT_STREAMFLAGS_EVENTCALLBACK | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM |
                 AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY | AUDCLNT_STREAMFLAGS_NOPERSIST,
                 duration, 0, reinterpret_cast<const WAVEFORMATEX*>(&ext), nullptr);
 
-            if (FAILED(hr) && isFloatFormat(*mix)) {
+            // Retry with standard multichannel speaker mask if driver had dwChannelMask == 0
+            if (FAILED(hr) && mask == 0 && fallbackChannelMask(ch) != 0) {
+                client = endpointClient(device);
+                WAVEFORMATEXTENSIBLE extMask = makeExtensibleFloat(ch, requestedRate, fallbackChannelMask(ch));
+                bytesPerFrame = extMask.Format.nBlockAlign;
+                hr = client->Initialize(AUDCLNT_SHAREMODE_SHARED,
+                    AUDCLNT_STREAMFLAGS_EVENTCALLBACK | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM |
+                    AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY | AUDCLNT_STREAMFLAGS_NOPERSIST,
+                    duration, 0, reinterpret_cast<const WAVEFORMATEX*>(&extMask), nullptr);
+            }
+
+            // Retry float conversion at the endpoint's native sample rate (44.1 / 88.2 / 96 / 176.4 / 192 kHz)
+            if (FAILED(hr) && mix->nSamplesPerSec != requestedRate) {
+                client = endpointClient(device);
+                const DWORD effMask = mask ? mask : fallbackChannelMask(ch);
+                WAVEFORMATEXTENSIBLE extNativeRate = makeExtensibleFloat(ch, mix->nSamplesPerSec, effMask);
+                renderRate = mix->nSamplesPerSec;
+                bytesPerFrame = extNativeRate.Format.nBlockAlign;
+                hr = client->Initialize(AUDCLNT_SHAREMODE_SHARED,
+                    AUDCLNT_STREAMFLAGS_EVENTCALLBACK | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM |
+                    AUDCLNT_STREAMFLAGS_NOPERSIST,
+                    duration, 0, reinterpret_cast<const WAVEFORMATEX*>(&extNativeRate), nullptr);
+            }
+
+            // Universal native mix fallback: supports 16-bit, 24-bit packed, 24-in-32, 32-bit int, and 32-bit float
+            if (FAILED(hr) && mixInfo.kind != PcmSampleKind::Unknown) {
                 // WASAPI requires a fresh IAudioClient after a failed Initialize call
                 client = endpointClient(device);
                 renderRate = mix->nSamplesPerSec;
                 renderChannels = ch;
+                renderBitDepth = mixInfo.validBits > 0 ? mixInfo.validBits : 32;
+                bytesPerFrame = mix->nBlockAlign;
+                sampleKind = mixInfo.kind;
                 hr = client->Initialize(AUDCLNT_SHAREMODE_SHARED,
                     AUDCLNT_STREAMFLAGS_EVENTCALLBACK | AUDCLNT_STREAMFLAGS_NOPERSIST,
                     duration, 0, mix.get(), nullptr);
@@ -822,6 +1109,9 @@ Renderer::Renderer(IMMDevice* device, unsigned requestedRate, REFERENCE_TIME dur
             check(AUDCLNT_E_UNSUPPORTED_FORMAT, L"Select an output with a stereo Windows mix format");
         }
         renderChannels = 2;
+        renderBitDepth = 32;
+        bytesPerFrame = sizeof(Stereo);
+        sampleKind = PcmSampleKind::Float32;
         const WAVEFORMATEX format = floatStereoFormat(renderRate);
         check(client->Initialize(AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_EVENTCALLBACK |
             AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY |
@@ -852,9 +1142,14 @@ UINT32 Renderer::available() const {
     return bufferFrames - padding;
 }
 
+void Renderer::writeFloatFrames(BYTE* dst, const float* interleavedFloat, UINT32 frames) const {
+    encodeFloatToPcm(sampleKind, interleavedFloat, frames, renderChannels, bytesPerFrame, dst);
+}
+
 CaptureDevice::CaptureDevice(IMMDevice* device, unsigned targetRate)
     : client(endpointClient(device)), rate(targetRate) {
     const auto mix = getMixFormat(client.Get());
+    const auto mixInfo = classifyWaveFormat(*mix, sizeof(WAVEFORMATEX) + mix->cbSize);
     const WORD ch = std::max<WORD>(1, mix->nChannels);
     const bool mixIsTargetFloat = isFloatFormat(*mix) && mix->nSamplesPerSec == targetRate;
     HRESULT hr = E_FAIL;
@@ -862,6 +1157,9 @@ CaptureDevice::CaptureDevice(IMMDevice* device, unsigned targetRate)
     if (mixIsTargetFloat) {
         channels = ch;
         rate = mix->nSamplesPerSec;
+        bitDepth = 32;
+        bytesPerFrame = mix->nBlockAlign;
+        sampleKind = PcmSampleKind::Float32;
         hr = client->Initialize(AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
             lowLatencyRenderDuration, 0, mix.get(), nullptr);
     } else {
@@ -869,16 +1167,43 @@ CaptureDevice::CaptureDevice(IMMDevice* device, unsigned targetRate)
         WAVEFORMATEXTENSIBLE ext = makeExtensibleFloat(ch, targetRate, mask);
         channels = ch;
         rate = targetRate;
+        bitDepth = 32;
+        bytesPerFrame = ext.Format.nBlockAlign;
+        sampleKind = PcmSampleKind::Float32;
         hr = client->Initialize(AUDCLNT_SHAREMODE_SHARED,
             AUDCLNT_STREAMFLAGS_EVENTCALLBACK | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM |
             AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY,
             lowLatencyRenderDuration, 0, reinterpret_cast<const WAVEFORMATEX*>(&ext), nullptr);
 
-        if (FAILED(hr) && isFloatFormat(*mix)) {
-            // Fresh IAudioClient for native mix fallback
+        if (FAILED(hr) && mask == 0 && fallbackChannelMask(ch) != 0) {
+            client = endpointClient(device);
+            WAVEFORMATEXTENSIBLE extMask = makeExtensibleFloat(ch, targetRate, fallbackChannelMask(ch));
+            bytesPerFrame = extMask.Format.nBlockAlign;
+            hr = client->Initialize(AUDCLNT_SHAREMODE_SHARED,
+                AUDCLNT_STREAMFLAGS_EVENTCALLBACK | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM |
+                AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY,
+                lowLatencyRenderDuration, 0, reinterpret_cast<const WAVEFORMATEX*>(&extMask), nullptr);
+        }
+
+        if (FAILED(hr) && mix->nSamplesPerSec != targetRate) {
+            client = endpointClient(device);
+            const DWORD effMask = mask ? mask : fallbackChannelMask(ch);
+            WAVEFORMATEXTENSIBLE extNativeRate = makeExtensibleFloat(ch, mix->nSamplesPerSec, effMask);
+            rate = mix->nSamplesPerSec;
+            bytesPerFrame = extNativeRate.Format.nBlockAlign;
+            hr = client->Initialize(AUDCLNT_SHAREMODE_SHARED,
+                AUDCLNT_STREAMFLAGS_EVENTCALLBACK | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM,
+                lowLatencyRenderDuration, 0, reinterpret_cast<const WAVEFORMATEX*>(&extNativeRate), nullptr);
+        }
+
+        if (FAILED(hr) && mixInfo.kind != PcmSampleKind::Unknown) {
+            // Fresh IAudioClient for native mix fallback (16/24-packed/24-in-32/32-int/32-float across all sample rates)
             client = endpointClient(device);
             channels = ch;
             rate = mix->nSamplesPerSec;
+            bitDepth = mixInfo.validBits > 0 ? mixInfo.validBits : 32;
+            bytesPerFrame = mix->nBlockAlign;
+            sampleKind = mixInfo.kind;
             hr = client->Initialize(AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
                 lowLatencyRenderDuration, 0, mix.get(), nullptr);
         }
@@ -895,6 +1220,10 @@ CaptureDevice::~CaptureDevice() {
 
 void CaptureDevice::start() {
     check(client->Start(), L"Start capture device");
+}
+
+void CaptureDevice::decodeToFloat(const BYTE* src, UINT32 frames, float* outInterleaved) const {
+    decodePcmToFloat(sampleKind, src, frames, channels, bytesPerFrame, outInterleaved);
 }
 
 unsigned parseNumber(std::wstring_view value) {

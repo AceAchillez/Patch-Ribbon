@@ -44,7 +44,17 @@ Pick **one** download below for your computer:
 - **Windows SmartScreen** may warn about this unsigned installer. Confirm you downloaded it from this release and compare its SHA-256 hash with `SHA256SUMS.txt` before running it.
 - **macOS Audio Permission:** Drag **`Patch Ribbon.app`** into **`Applications`** before opening. When you create your first app route, click **`Allow`** on macOS's *System Audio Recording* prompt (uses Core Audio Process Taps; no screen video is captured).
 - **Safe Mute Protection:** Saved workspaces, microphones, and System Audio routes start with **`SAFE MUTED`** lit in amber so speakers never blast unexpectedly on startup. Check your input meters, then click **`SAFE MUTED`** in the top-right corner (or press `Ctrl+Alt+Shift+M` on Windows / `Control+Option+Shift+M` on macOS) to unmute.
-- **Sending Audio into Discord, OBS, or Zoom:** Routing directly to headphones, speakers, DACs, or audio interfaces works out of the box. To send routed audio *into another application* as a virtual mic, install free [**VB-CABLE**](https://vb-audio.com/Cable/) (Windows) or [**BlackHole 2ch**](https://existential.audio/blackhole/) (macOS).
+- **Sending Audio into Discord, OBS, or Zoom:** Routing directly to headphones, speakers, DACs, or audio interfaces works out of the box. To send routed audio *into another application* as a virtual mic, use the optional **Patch Ribbon Cable Add-on** (click **`○ Cables`** in the top bar) — or use free [**VB-CABLE**](https://vb-audio.com/Cable/) (Windows) or [**BlackHole 2ch**](https://existential.audio/blackhole/) (macOS).
+
+---
+
+## Optional Patch Ribbon Cable Add-on
+
+Patch Ribbon works out of the box without installing any audio driver. If you want dedicated virtual cables to route apps or microphones into **Discord, OBS Studio, Zoom, or a DAW**, open the **`○ Cables`** pill in the header (or **Settings `⚙` → Manage Patch Cables…**):
+
+- **macOS (Apple Silicon):** Includes an optional built-in Core Audio HAL virtual cable driver (`1–4` cables, `2ch Stereo` or `8ch Multichannel`) with **1-click install, reconfigure, and uninstall** inside the app. Once active, Patch Ribbon labels its cables **`[PATCH CABLE]`** and the **Route to Discord / OBS** recipe patches directly to them.
+- **Windows 11:** Includes the optional WaveRT/WDM driver source (`drivers/windows/PatchRibbonCable`) and the `patch-ribbon-cable.exe` Cable Manager CLI. Because Secure-Boot Windows 11 requires **Microsoft WHQL / Attestation signing** for kernel audio drivers, standard Windows installers keep **`PrivilegesRequired=lowest`** (zero admin prompt) and default to the honest signing notice until a WHQL-signed driver package is supplied via `/DCableDriverDir=...`. In the meantime, Patch Ribbon detects and works seamlessly with **VB-CABLE** or any other installed virtual audio cable.
+- **Supported Formats:** Handles **16-bit, 24-bit, 32-bit integer, and 32-bit float** audio across **44.1 kHz, 48 kHz, 88.2 kHz, 96 kHz, 176.4 kHz, and 192 kHz** sample rates with adaptive cross-rate sinc resampling.
 
 ---
 

@@ -41,14 +41,19 @@ public:
         if (flag(item,"offline")) sub="OFFLINE";
         else if (source) {
             sub=item["sourceKind"]=="system" ? "SYSTEM LOOPBACK" :
-                item["sourceKind"]=="capture" ? QString("INPUT · %1ch").arg(num(item,"channels")) :
+                item["sourceKind"]=="capture" ? QString("INPUT · %1ch").arg(num(item,"channels"))+endpointBadge(item,false) :
                 flag(item,"active") ? "APP · PLAYING" : "APP · IDLE";
         } else {
             auto col=cols[index];
-            sub=expanded ? "Ch "+pairName(col.left,col.right) :
-                QString("%1ch · %2").arg(num(item,"channels")).arg(rate(num(item,"sampleRate")));
+            auto badge=endpointBadge(item,false);
+            if (expanded) sub="Ch "+pairName(col.left,col.right)+(role==Qt::ToolTipRole ? badge : QString());
+            else sub=QString("%1ch · %2").arg(num(item,"channels")).arg(rate(num(item,"sampleRate")))+badge;
         }
-        if (role==Qt::DisplayRole) name=QFontMetrics(qApp->font()).elidedText(name,Qt::ElideRight,source ? 148 : 115);
+        if (role==Qt::DisplayRole) {
+            QFontMetrics fm(qApp->font());
+            name=fm.elidedText(name,Qt::ElideRight,source ? 148 : 115);
+            sub=fm.elidedText(sub,Qt::ElideRight,source ? 148 : 128);
+        }
         return name+"\n"+sub;
     }
     void refresh(bool split) {

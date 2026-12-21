@@ -32,20 +32,34 @@ for size in 16 32 128 256 512; do
 done
 iconutil -c icns "$icons/PatchRibbon.iconset" -o "$resources/PatchRibbon.icns"
 
+identity="${PATCH_RIBBON_SIGN_IDENTITY:--}"
+PATCH_RIBBON_SIGN_IDENTITY="$identity" PATCH_RIBBON_TEST_HAL="${PATCH_RIBBON_TEST_HAL:-0}" \
+    bash "$root/drivers/macos/PatchRibbonCable/build.sh" "$icons/driver"
+driver_src="$icons/driver/PatchRibbonCable.driver"
+if [[ ! -d "$driver_src" && -d "$icons/driver/Contents" ]]; then
+    driver_src="$icons/driver"
+fi
+[[ -d "$driver_src" ]] || { echo "Expected built HAL driver at $driver_src" >&2; exit 1; }
+mkdir -p "$resources/Drivers"
+ditto "$driver_src" "$resources/Drivers/PatchRibbonCable.driver"
+chmod -R u+rwX,go+rX "$resources/Drivers/PatchRibbonCable.driver"
+
 common=(-std=c++20 -O2 -mmacosx-version-min=14.2 -Wall -Wextra -DQT_NO_KEYWORDS -I"$root/native"
     -F"$qt/lib" -framework QtCore -framework QtGui -framework QtWidgets -framework QtSvg
     "$root"/native/*.cpp "$icons/resources.cpp")
 xcrun clang++ "${common[@]}" -fobjc-arc -Wl,-rpath,@executable_path/../Frameworks \
-    -I"$root/src" "$root/macos/main.mm" "$root/macos/RouteState.mm" "$root/macos/AudioGraph.mm" \
-    -framework AppKit -framework CoreAudio -framework AudioToolbox -framework AVFoundation -framework Carbon -o "$app/Contents/MacOS/PatchRibbon"
-identity="${PATCH_RIBBON_SIGN_IDENTITY:--}"
+    -I"$root/src" "$root/macos/main.mm" "$root/macos/RouteState.mm" "$root/macos/AudioGraph.mm" "$root/macos/CableManager.mm" \
+    -framework AppKit -framework CoreAudio -framework AudioToolbox -framework AVFoundation -framework Carbon -framework Security -o "$app/Contents/MacOS/PatchRibbon"
 if [ "$identity" = - ]; then
     "$qt/bin/macdeployqt" "$app" -always-overwrite -codesign=-
+    codesign --force --sign - "$resources/Drivers/PatchRibbonCable.driver"
     codesign --force --sign - "$app"
 else
     "$qt/bin/macdeployqt" "$app" -always-overwrite -sign-for-notarization="$identity"
-    codesign --force --options runtime --entitlements "$root/macos/AudioInput.entitlements" --sign "$identity" "$app"
+    codesign --force --options runtime --timestamp --sign "$identity" "$resources/Drivers/PatchRibbonCable.driver"
+    codesign --force --options runtime --timestamp --entitlements "$root/macos/AudioInput.entitlements" --sign "$identity" "$app"
 fi
+codesign --verify --deep --strict "$resources/Drivers/PatchRibbonCable.driver"
 codesign --verify --deep --strict "$app"
 if [[ "${PATCH_RIBBON_TEST_UI:-0}" == 1 ]]; then
     mkdir -p "$output/tests"

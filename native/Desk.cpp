@@ -86,6 +86,7 @@ Desk::Desk(Engine& backend,bool withTray) : engine(backend) {
     engine.toggleMute=[this]{ send("setPanicMute",{{"muted",!flag(state,"panicMute")}}); };
     engine.reopen=[this]{open();};
     tools->addWidget(mute=button("SAFE MUTE","Toggle Safe Mute for all outputs",engine.toggleMute,"mute"));
+    tools->addWidget(cablesBtn=button("\u25cb Cables","Patch Cables Add-on",[this]{cables();}));
     tools->addWidget(button("⚙","Settings and Quit",[this]{settings();}));
     frame->addWidget(header);
     frame->addWidget(warning=label("","alert"));
@@ -129,6 +130,15 @@ Desk::~Desk() {
     qApp->removeEventFilter(this);
     engine.reopen={};
     engine.toggleMute={};
+    syncCableDialog={};
+    if (cableDialog) {
+        cableDialog->disconnect(this);
+        delete cableDialog;
+    }
+    if (dialog) {
+        dialog->disconnect(this);
+        delete dialog;
+    }
     if (tray) tray->hide();
     // Finish native hide events and model teardown before member caches expire.
     hide();
@@ -270,6 +280,12 @@ void Desk::render() {
     live->setText(QString("●  %1Hz  ·  %2/%3 live").arg(rate(num(state,"engineSampleRate"))).arg(count).arg(routes.size()));
     mute->setText(muted ? "SAFE MUTED" : "SAFE MUTE");
     highlight(mute,muted);
+    const auto cableAddon = state["cableAddon"].toObject();
+    const bool cableActive = flag(cableAddon,"active");
+    cablesBtn->setText(cableActive ? QStringLiteral("\u25cf Cables") : QStringLiteral("\u25cb Cables"));
+    cablesBtn->setToolTip(cableActive ? "Patch Cables Add-on \u00b7 Active" : "Patch Cables Add-on \u00b7 Optional");
+    cablesBtn->setAccessibleName("Patch Cables Add-on");
+    highlight(cablesBtn,cableActive);
     undo->setEnabled(flag(state,"canUndo"));
     undo->setToolTip("Undo "+str(state,"undoLabel"));
     auto bank=state["snapshots"].toArray();
@@ -355,6 +371,7 @@ void Desk::render() {
         ++pos;
     }
     if (pages->currentIndex()==1) grid->sync();
+    if (cableDialog && syncCableDialog) syncCableDialog();
     auto r=lookup(routes,selected);
     QString service=mac ? "Core Audio" : flag(state,"mmcssActive") ? "MMCSS" : "Standby";
     QString info="Signal Trace · Select or create a route to inspect source, engine and output health.";

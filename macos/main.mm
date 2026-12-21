@@ -1,6 +1,7 @@
 #import <AppKit/AppKit.h>
 #import <Carbon/Carbon.h>
 #import "AudioGraph.h"
+#import "CableManager.h"
 #import "RouteState.h"
 #import "WorkspaceLock.h"
 #include "../native/Desk.hpp"
@@ -54,6 +55,9 @@ public:
     explicit MacEngine(NSURL *workspace) {
         audio = [[PRRouteState alloc] initWithStateURL:[workspace URLByAppendingPathComponent:@"state.json"]
             asynchronousGraph:YES];
+        if (!audio.cables) {
+            audio.cables = [[PRCableManager alloc] initWithReadOnly:NO];
+        }
         EventTypeSpec spec{kEventClassKeyboard,kEventHotKeyPressed};
         if (InstallApplicationEventHandler(hotkey,1,&spec,this,&handler) == noErr)
             audio.hotkeyActive = RegisterEventHotKey(kVK_ANSI_M,controlKey | optionKey | shiftKey,
@@ -88,7 +92,7 @@ public:
     bool hasMeters() const override { return audio.graph.hasMeterSources; }
     void tick(bool visible) override {
         @autoreleasepool {
-            if (visible || audio.hasRoutes || audio.graph.hasPendingDrains) [audio refreshInventory];
+            if (visible || audio.hasRoutes || audio.graph.hasPendingDrains || audio.cables.busy) [audio refreshInventory];
             else [audio flush];
         }
     }

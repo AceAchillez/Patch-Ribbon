@@ -29,6 +29,32 @@ struct Fixture final : Engine {
                 {"endpoint","Studio Headphones"},{"endpointId","a"},{"streamCount",2}},
                 Object{{"pid",102},{"identityKey","call"},{"name","Voice Chat"},{"active",false}}}},
            {"inputs",Array{Object{{"id","mic"},{"name","Line / Mic Interface"},{"channels",4},{"sampleRate",48000},{"isDefault",true}}}},
+           {"cableAddon",Object{
+               {"platform","macos"},
+               {"installed",false},
+               {"active",false},
+               {"bundledAvailable",true},
+               {"signingStatus","signed_notarized"},
+               {"version","0.5.0"},
+               {"cableCount",1},
+               {"maxCables",4},
+               {"channelsPerCable",2},
+               {"patchRibbonCables",Array{}},
+               {"thirdPartyCables",Array{Object{
+                   {"name","VB-Audio Virtual Cable"},
+                   {"playbackId","b"},
+                   {"captureId","vb-in"},
+                   {"channels",2},
+                   {"sampleRate",48000},
+                   {"bitDepth",24},
+                   {"healthy",true},
+                   {"warning",""}
+               }}},
+               {"statusText","Optional Patch Ribbon Cable add-on is not installed."},
+               {"actionHint","Install to route apps or mics into Discord, OBS, or Zoom."},
+               {"busy",false},
+               {"lastError",""}
+           }},
            {"routes",Array{}}};
     }
     Object state() override { return s; }
@@ -73,6 +99,45 @@ struct Fixture final : Engine {
                 if (routes.at(i)["id"]==msg["id"]) routes.removeAt(i);
         }
         if (cmd=="clearAllRoutes") routes=Array{};
+        if (cmd=="installCableAddon") {
+            auto addon=s["cableAddon"].toObject();
+            int count=std::max(1,num(msg,"cableCount"));
+            int ch=num(msg,"channelsPerCable")==8 ? 8 : 2;
+            addon["installed"]=true;
+            addon["active"]=true;
+            addon["cableCount"]=count;
+            addon["channelsPerCable"]=ch;
+            addon["statusText"]=QString("%1 Patch Ribbon Cable%2 active.").arg(count).arg(count==1 ? "" : "s");
+            addon["actionHint"]="Select Patch Ribbon Cable as your microphone in Discord, OBS, or Zoom.";
+            Array pr;
+            pr.append(Object{{"id","cable-a"},{"name","Patch Ribbon Cable A"},{"playbackId","pr-a"},
+                {"captureId","pr-a-in"},{"channels",ch},{"sampleRate",96000},{"bitDepth",32},{"isFloat",true},{"online",true}});
+            addon["patchRibbonCables"]=pr;
+            s["cableAddon"]=addon;
+            auto outs=s["outputs"].toArray();
+            bool hasPr=false;
+            for (QJsonValue o : outs) if (o["id"]=="pr-a") hasPr=true;
+            if (!hasPr) outs.append(Object{{"id","pr-a"},{"name","Patch Ribbon Cable A"},{"channels",ch},
+                {"sampleRate",48000},{"isVirtual",true},{"isPatchRibbonCable",true}});
+            s["outputs"]=outs;
+        }
+        if (cmd=="configureCableAddon") {
+            auto addon=s["cableAddon"].toObject();
+            addon["cableCount"]=std::max(1,num(msg,"cableCount"));
+            addon["channelsPerCable"]=num(msg,"channelsPerCable")==8 ? 8 : 2;
+            s["cableAddon"]=addon;
+        }
+        if (cmd=="uninstallCableAddon") {
+            auto addon=s["cableAddon"].toObject();
+            addon["installed"]=false;
+            addon["active"]=false;
+            addon["patchRibbonCables"]=Array{};
+            addon["statusText"]="Optional Patch Ribbon Cable add-on is not installed.";
+            s["cableAddon"]=addon;
+            auto outs=s["outputs"].toArray();
+            for (int i=outs.size()-1;i>=0;--i) if (outs.at(i)["isPatchRibbonCable"].toBool()) outs.removeAt(i);
+            s["outputs"]=outs;
+        }
         s["routes"]=routes;
     }
 };
@@ -97,6 +162,133 @@ int main(int argc,char** argv) {
         };
         check(engine.log.isEmpty(),"launch changed routing");
         capture("empty");
+        // Verify 4 Patch Recipes + header controls fit cleanly with zero overlap at minimum 840x540
+        desk.resize(840,540);
+        drain();
+        {
+            auto page=desk.findChild<QStackedWidget*>();
+            auto scroll=qobject_cast<QScrollArea*>(page->currentWidget());
+            check(scroll && !scroll->horizontalScrollBar()->isVisible(),"empty 840px horizontal overflow");
+            QList<QPushButton*> recipeBtns;
+            for (auto b : desk.findChildren<QPushButton*>())
+                if (b->isVisible() && b->objectName()=="recipe") recipeBtns.append(b);
+            check(recipeBtns.size()==4,"expected 4 patch recipe cards");
+            for (int i=0;i<recipeBtns.size();++i)
+                for (int j=i+1;j<recipeBtns.size();++j)
+                    check(!recipeBtns[i]->geometry().intersects(recipeBtns[j]->geometry()),"overlapping recipe cards at 840px");
+            auto headerBar=desk.findChild<QFrame*>("bar");
+            check(headerBar,"missing header bar");
+            QList<QPushButton*> hdrBtns;
+            for (auto b : headerBar->findChildren<QPushButton*>())
+                if (b->isVisible()) hdrBtns.append(b);
+            check(hdrBtns.contains(button("Patch Cables Add-on")),"cables header button missing");
+            for (int i=0;i<hdrBtns.size();++i)
+                for (int j=i+1;j<hdrBtns.size();++j) {
+                    const QRect ri(hdrBtns[i]->mapTo(headerBar,QPoint(0,0)),hdrBtns[i]->size());
+                    const QRect rj(hdrBtns[j]->mapTo(headerBar,QPoint(0,0)),hdrBtns[j]->size());
+                    check(!ri.intersects(rj),"overlapping header controls at 840px");
+                }
+            capture("empty-840");
+        }
+        desk.resize(1280,820);
+        drain();
+        auto captureWidget=[&](QWidget* w,QString name){
+            if (argc>1) check(w->grab().save(QDir(argv[1]).filePath(name+".png")),"capture");
+        };
+        // Verify "Route to Discord or OBS" opens Cables dialog when no virtual cable exists
+        {
+            const Array savedOutputs=engine.s["outputs"].toArray();
+            Array noVirt;
+            for (QJsonValue o : savedOutputs) {
+                auto obj=o.toObject();
+                obj["isVirtual"]=false;
+                noVirt.append(obj);
+            }
+            engine.s["outputs"]=noVirt;
+            desk.send("refreshCableStatus");
+            drain();
+            auto discordBtn=button("Route to Discord or OBS");
+            check(discordBtn->isEnabled(),"Discord/OBS recipe must remain enabled without virtual cable");
+            discordBtn->click();
+            drain();
+            auto cd=desk.findChild<QDialog*>();
+            check(cd && cd->windowTitle()=="Patch Ribbon Cable Add-on","Discord/OBS recipe did not open Cables dialog");
+            check(engine.log.last()["cmd"]=="refreshCableStatus","opening Cables did not refresh status");
+            cd->accept();
+            drain();
+            engine.s["outputs"]=savedOutputs;
+            desk.send("refreshCableStatus");
+            drain();
+        }
+        // Test Patch Cables header button -> install -> live update -> uninstall
+        {
+            click("Patch Cables Add-on");
+            check(engine.log.last()["cmd"]=="refreshCableStatus","header Cables click did not refresh");
+            auto cd=desk.findChild<QDialog*>();
+            check(cd && cd->windowTitle()=="Patch Ribbon Cable Add-on","header Cables did not open dialog");
+            captureWidget(cd,"cables-uninstalled");
+            bool sawThirdPartyFmt=false;
+            for (auto l : cd->findChildren<QLabel*>())
+                if (l->isVisible() && l->text().contains("48.0 kHz") && l->text().contains("24-bit")) sawThirdPartyFmt=true;
+            check(sawThirdPartyFmt,"Cables dialog missing third-party sampleRate/bitDepth readout");
+            click("Install Patch Ribbon Cable");
+            check(engine.log.last()["cmd"]=="installCableAddon","install command missing");
+            check(flag(engine.s["cableAddon"].toObject(),"active"),"cable addon did not activate");
+            // Open dialog must live-update with Uninstall, active cable name, and bit depth
+            bool sawCable=false,sawCableFmt=false;
+            for (auto l : cd->findChildren<QLabel*>()) {
+                if (!l->isVisible()) continue;
+                if (l->text().contains("Patch Ribbon Cable A")) sawCable=true;
+                if (l->text().contains("96.0 kHz") && l->text().contains("32-bit float")) sawCableFmt=true;
+            }
+            check(sawCable,"Cables dialog did not live-update active cable list");
+            check(sawCableFmt,"Cables dialog missing active cable sampleRate/bitDepth readout");
+            check(button("Patch Cables Add-on")->text().contains(QStringLiteral("\u25cf")),"header Cables pill did not light active");
+            // Verify output dropdown shows [PATCH CABLE] badge for Patch Ribbon Cable A
+            bool sawPatchBadge=false;
+            for (auto p : desk.findChildren<QComboBox*>()) {
+                if (p->accessibleName()!="Output") continue;
+                for (int i=0;i<p->count();++i)
+                    if (p->itemText(i).contains("PATCH CABLE")) sawPatchBadge=true;
+            }
+            check(sawPatchBadge,"missing PATCH CABLE badge in output picker");
+            // Verify Discord/OBS recipe prefers Patch Ribbon Cable A
+            check(button("Route to Discord or OBS")->toolTip().contains("Patch Ribbon Cable A"),
+                "Discord/OBS recipe did not prefer Patch Ribbon Cable A");
+            captureWidget(cd,"cables-installed");
+            click("Apply Configuration");
+            check(engine.log.last()["cmd"]=="configureCableAddon","configure command missing");
+            click("Uninstall Cable Add-on");
+            check(engine.log.last()["cmd"]=="uninstallCableAddon","uninstall command missing");
+            check(!flag(engine.s["cableAddon"].toObject(),"installed"),"uninstall did not clear installed flag");
+            click("Done");
+            // Test Windows unsigned source-only info tile rendering
+            const Object savedAddon=engine.s["cableAddon"].toObject();
+            engine.s["cableAddon"]=Object{
+                {"platform","windows"},{"installed",false},{"active",false},
+                {"bundledAvailable",false},{"signingStatus","unsigned_source_only"},
+                {"statusText","Windows driver source ready; signing required."},
+                {"thirdPartyCables",Array{Object{{"name","VB-Audio Virtual Cable"},{"channels",2},{"sampleRate",48000},{"bitDepth",24},{"healthy",true},{"warning",""}}}}
+            };
+            click("Patch Cables Add-on");
+            cd=desk.findChild<QDialog*>();
+            bool sawWhql=false;
+            for (auto l : cd->findChildren<QLabel*>())
+                if (l->isVisible() && l->text().contains("WHQL")) sawWhql=true;
+            check(sawWhql,"Windows unsigned info tile missing WHQL explanation");
+            click("Refresh Status");
+            check(engine.log.last()["cmd"]=="refreshCableStatus","Refresh Status button failed");
+            captureWidget(cd,"cables-windows-unsigned");
+            click("Done");
+            engine.s["cableAddon"]=savedAddon;
+            // Test Settings -> Manage Patch Cables…
+            click("Settings and Quit");
+            click("Manage Patch Cables");
+            cd=desk.findChild<QDialog*>();
+            check(cd && cd->windowTitle()=="Patch Ribbon Cable Add-on","Settings Manage Patch Cables did not open Cables dialog");
+            click("Done");
+            engine.log.clear();
+        }
         auto search=desk.findChild<QLineEdit*>();
         check(search,"source search");
         search->setFocus();

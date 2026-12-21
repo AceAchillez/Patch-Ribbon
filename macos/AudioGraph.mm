@@ -71,21 +71,269 @@ unsigned channelCount(AudioObjectID device, UInt32 scope) {
 }
 
 unsigned nominalRate(AudioObjectID device) {
-    return static_cast<unsigned>(property<Float64>(device, kAudioDevicePropertyNominalSampleRate));
+    Float64 rate = property<Float64>(device, kAudioDevicePropertyNominalSampleRate);
+    if (rate <= 0) {
+        for (UInt32 scope : {kAudioDevicePropertyScopeOutput, kAudioDevicePropertyScopeInput}) {
+            for (auto stream : objectList(device, kAudioDevicePropertyStreams, scope)) {
+                auto f = property<AudioStreamBasicDescription>(stream, kAudioStreamPropertyVirtualFormat);
+                if (f.mSampleRate > 0) {
+                    rate = f.mSampleRate;
+                    break;
+                }
+            }
+            if (rate > 0) break;
+        }
+    }
+    return rate > 0 ? static_cast<unsigned>(std::lround(rate)) : 0u;
 }
 
-bool floatStreams(AudioObjectID device, UInt32 scope) {
+enum class PcmKind : uint8_t {
+    Unsupported = 0,
+    Float32Native,
+    Float32Swap,
+    Float64Native,
+    Float64Swap,
+    Int16,
+    Int24Packed,
+    Int24In32High,
+    Int24In32Low,
+    Int32,
+};
+
+struct StreamDecoder {
+    PcmKind kind = PcmKind::Unsupported;
+    bool bigEndian = false;
+    unsigned channelsPerBuffer = 0;
+    unsigned bytesPerFrame = 0;
+    unsigned bytesPerSample = 0;
+    unsigned validBits = 32;
+};
+
+StreamDecoder classifyVirtualStream(const AudioStreamBasicDescription &f) {
+    if (f.mFormatID != kAudioFormatLinearPCM || !f.mChannelsPerFrame || !f.mBytesPerFrame) return {};
+    const bool nonInterleaved = (f.mFormatFlags & kAudioFormatFlagIsNonInterleaved) != 0;
+    const unsigned channelsPerBuffer = nonInterleaved ? 1u : f.mChannelsPerFrame;
+    if (f.mBytesPerFrame % channelsPerBuffer != 0) return {};
+    const unsigned bytesPerSample = f.mBytesPerFrame / channelsPerBuffer;
+    const bool isFloat = (f.mFormatFlags & kAudioFormatFlagIsFloat) != 0;
+    const bool isSigned = (f.mFormatFlags & kAudioFormatFlagIsSignedInteger) != 0;
+    const bool bigEndian = (f.mFormatFlags & kAudioFormatFlagIsBigEndian) != 0;
+    const bool alignedHigh = (f.mFormatFlags & kAudioFormatFlagIsAlignedHigh) != 0;
+
+    StreamDecoder d{};
+    d.bigEndian = bigEndian;
+    d.channelsPerBuffer = channelsPerBuffer;
+    d.bytesPerFrame = f.mBytesPerFrame;
+    d.bytesPerSample = bytesPerSample;
+    d.validBits = f.mBitsPerChannel ? f.mBitsPerChannel : bytesPerSample * 8;
+
+    if (isFloat && bytesPerSample == 4 && d.validBits == 32) {
+        d.kind = bigEndian ? PcmKind::Float32Swap : PcmKind::Float32Native;
+    } else if (isFloat && bytesPerSample == 8 && d.validBits == 64) {
+        d.kind = bigEndian ? PcmKind::Float64Swap : PcmKind::Float64Native;
+    } else if (!isFloat && isSigned && bytesPerSample == 2 && d.validBits == 16) {
+        d.kind = PcmKind::Int16;
+    } else if (!isFloat && isSigned && bytesPerSample == 3 && d.validBits == 24) {
+        d.kind = PcmKind::Int24Packed;
+    } else if (!isFloat && isSigned && bytesPerSample == 4 && d.validBits == 32) {
+        d.kind = PcmKind::Int32;
+    } else if (!isFloat && isSigned && bytesPerSample == 4 && d.validBits >= 16 && d.validBits < 32) {
+        d.kind = alignedHigh ? PcmKind::Int24In32High : PcmKind::Int24In32Low;
+    }
+    return d;
+}
+
+bool inspectCaptureStreams(AudioObjectID device, UInt32 scope,
+                           std::vector<StreamDecoder> &decoders, bool &allFloat32Native) {
+    decoders.clear();
+    allFloat32Native = true;
     auto streams = objectList(device, kAudioDevicePropertyStreams, scope);
     if (streams.empty()) return false;
     for (auto stream : streams) {
         auto format = property<AudioStreamBasicDescription>(stream, kAudioStreamPropertyVirtualFormat);
-        if (format.mFormatID != kAudioFormatLinearPCM || format.mBitsPerChannel != 32 ||
-            !(format.mFormatFlags & kAudioFormatFlagIsFloat) ||
-            (format.mFormatFlags & kAudioFormatFlagIsBigEndian) ||
-            format.mBytesPerFrame != sizeof(float) * ((format.mFormatFlags & kAudioFormatFlagIsNonInterleaved)
-                ? 1 : format.mChannelsPerFrame)) return false;
+        auto decoder = classifyVirtualStream(format);
+        if (decoder.kind == PcmKind::Unsupported) return false;
+        if (decoder.kind != PcmKind::Float32Native) allFloat32Native = false;
+        const bool nonInterleaved = (format.mFormatFlags & kAudioFormatFlagIsNonInterleaved) != 0;
+        const unsigned bufferCount = nonInterleaved ? format.mChannelsPerFrame : 1u;
+        for (unsigned b = 0; b < bufferCount; ++b) decoders.push_back(decoder);
     }
-    return true;
+    return !decoders.empty();
+}
+
+struct DecodedChannel {
+    const uint8_t *base = nullptr;
+    StreamDecoder decoder{};
+    unsigned frames = 0;
+};
+
+DecodedChannel decodedChannel(const AudioBufferList *buffers,
+                              const std::vector<StreamDecoder> &decoders, unsigned number) {
+    if (!buffers) return {};
+    for (unsigned i = 0; i < buffers->mNumberBuffers; ++i) {
+        const auto &buffer = buffers->mBuffers[i];
+        if (number < buffer.mNumberChannels) {
+            if (!buffer.mData || i >= decoders.size()) return {};
+            const auto &dec = decoders[i];
+            if (!dec.bytesPerFrame || !dec.bytesPerSample) return {};
+            return {
+                static_cast<const uint8_t *>(buffer.mData) + number * dec.bytesPerSample,
+                dec,
+                static_cast<unsigned>(buffer.mDataByteSize / dec.bytesPerFrame)
+            };
+        }
+        number -= buffer.mNumberChannels;
+    }
+    return {};
+}
+
+uint16_t loadU16(const uint8_t *p, bool bigEndian) {
+    return bigEndian
+        ? static_cast<uint16_t>((static_cast<uint16_t>(p[0]) << 8) | p[1])
+        : static_cast<uint16_t>(static_cast<uint16_t>(p[0]) | (static_cast<uint16_t>(p[1]) << 8));
+}
+
+uint32_t loadU32(const uint8_t *p, bool bigEndian) {
+    uint32_t v = 0;
+    std::memcpy(&v, p, sizeof(v));
+    return bigEndian ? __builtin_bswap32(v) : v;
+}
+
+uint64_t loadU64(const uint8_t *p, bool bigEndian) {
+    uint64_t v = 0;
+    std::memcpy(&v, p, sizeof(v));
+    return bigEndian ? __builtin_bswap64(v) : v;
+}
+
+float decodeSample(const DecodedChannel &ch, unsigned frame) {
+    if (!ch.base || frame >= ch.frames) return 0.0f;
+    const uint8_t *p = ch.base + static_cast<std::size_t>(frame) * ch.decoder.bytesPerFrame;
+    switch (ch.decoder.kind) {
+        case PcmKind::Float32Native: {
+            float v = 0.0f;
+            std::memcpy(&v, p, sizeof(v));
+            return v;
+        }
+        case PcmKind::Float32Swap: {
+            uint32_t u = loadU32(p, true);
+            float v = 0.0f;
+            std::memcpy(&v, &u, sizeof(v));
+            return v;
+        }
+        case PcmKind::Float64Native:
+        case PcmKind::Float64Swap: {
+            uint64_t u = loadU64(p, ch.decoder.bigEndian);
+            double v = 0.0;
+            std::memcpy(&v, &u, sizeof(v));
+            return static_cast<float>(v);
+        }
+        case PcmKind::Int16: {
+            int16_t s = static_cast<int16_t>(loadU16(p, ch.decoder.bigEndian));
+            return static_cast<float>(s) * (1.0f / 32768.0f);
+        }
+        case PcmKind::Int24Packed: {
+            uint32_t u = ch.decoder.bigEndian
+                ? ((static_cast<uint32_t>(p[0]) << 16) | (static_cast<uint32_t>(p[1]) << 8) | p[2])
+                : (static_cast<uint32_t>(p[0]) | (static_cast<uint32_t>(p[1]) << 8) | (static_cast<uint32_t>(p[2]) << 16));
+            int32_t s = static_cast<int32_t>(u << 8) >> 8;
+            return static_cast<float>(static_cast<double>(s) * (1.0 / 8388608.0));
+        }
+        case PcmKind::Int24In32High: {
+            const unsigned padBits = 32u - std::clamp(ch.decoder.validBits, 16u, 31u);
+            const uint32_t mask = ~((1u << padBits) - 1u);
+            int32_t s = static_cast<int32_t>(loadU32(p, ch.decoder.bigEndian) & mask);
+            return static_cast<float>(static_cast<double>(s) * (1.0 / 2147483648.0));
+        }
+        case PcmKind::Int32: {
+            int32_t s = static_cast<int32_t>(loadU32(p, ch.decoder.bigEndian));
+            return static_cast<float>(static_cast<double>(s) * (1.0 / 2147483648.0));
+        }
+        case PcmKind::Int24In32Low: {
+            uint32_t u = loadU32(p, ch.decoder.bigEndian);
+            const unsigned bits = std::clamp(ch.decoder.validBits, 16u, 31u);
+            const unsigned shift = 32u - bits;
+            int32_t s = static_cast<int32_t>(u << shift) >> shift;
+            const double scale = std::ldexp(1.0, -(static_cast<int>(bits) - 1));
+            return static_cast<float>(static_cast<double>(s) * scale);
+        }
+        case PcmKind::Unsupported:
+            return 0.0f;
+    }
+    return 0.0f;
+}
+
+struct EndpointFormatInfo {
+    unsigned bitDepth = 32;
+    bool isFloat = true;
+    NSArray<NSNumber *> *supportedRates = @[];
+    NSArray<NSNumber *> *supportedBitDepths = @[];
+};
+
+EndpointFormatInfo endpointFormatInfo(AudioObjectID device, UInt32 scope, unsigned activeRate) {
+    EndpointFormatInfo info;
+    auto streams = objectList(device, kAudioDevicePropertyStreams, scope);
+    if (!streams.empty()) {
+        auto phys = property<AudioStreamBasicDescription>(streams.front(), kAudioStreamPropertyPhysicalFormat);
+        auto virt = property<AudioStreamBasicDescription>(streams.front(), kAudioStreamPropertyVirtualFormat);
+        const auto &chosen = (phys.mFormatID == kAudioFormatLinearPCM &&
+                              (phys.mBitsPerChannel > 0 || phys.mBytesPerFrame > 0)) ? phys : virt;
+        if (chosen.mFormatID == kAudioFormatLinearPCM) {
+            unsigned bits = chosen.mBitsPerChannel;
+            if (!bits && chosen.mChannelsPerFrame > 0) {
+                const bool nonInterleaved = (chosen.mFormatFlags & kAudioFormatFlagIsNonInterleaved) != 0;
+                const unsigned denom = nonInterleaved ? 1u : chosen.mChannelsPerFrame;
+                bits = (chosen.mBytesPerFrame / std::max(denom, 1u)) * 8u;
+            }
+            if (bits > 0) info.bitDepth = bits;
+            info.isFloat = (chosen.mFormatFlags & kAudioFormatFlagIsFloat) != 0;
+        }
+
+        auto fmtKey = address(kAudioStreamPropertyAvailablePhysicalFormats);
+        UInt32 fmtSize = 0;
+        NSMutableSet<NSNumber *> *bitsSet = [NSMutableSet setWithObject:@(info.bitDepth)];
+        if (AudioObjectGetPropertyDataSize(streams.front(), &fmtKey, 0, nullptr, &fmtSize) == noErr &&
+            fmtSize >= sizeof(AudioStreamRangedDescription)) {
+            std::vector<AudioStreamRangedDescription> descs(fmtSize / sizeof(AudioStreamRangedDescription));
+            if (AudioObjectGetPropertyData(streams.front(), &fmtKey, 0, nullptr, &fmtSize, descs.data()) == noErr) {
+                descs.resize(fmtSize / sizeof(AudioStreamRangedDescription));
+                for (const auto &d : descs) {
+                    if (d.mFormat.mFormatID == kAudioFormatLinearPCM && d.mFormat.mBitsPerChannel >= 16 &&
+                        d.mFormat.mBitsPerChannel <= 64) {
+                        [bitsSet addObject:@(d.mFormat.mBitsPerChannel)];
+                    }
+                }
+            }
+        }
+        info.supportedBitDepths = [bitsSet.allObjects sortedArrayUsingSelector:@selector(compare:)];
+    } else {
+        info.supportedBitDepths = @[@32];
+    }
+
+    NSMutableSet<NSNumber *> *rateSet = [NSMutableSet set];
+    if (activeRate > 0) [rateSet addObject:@(activeRate)];
+    auto rateKey = address(kAudioDevicePropertyAvailableNominalSampleRates);
+    UInt32 rateSize = 0;
+    if (AudioObjectGetPropertyDataSize(device, &rateKey, 0, nullptr, &rateSize) == noErr &&
+        rateSize >= sizeof(AudioValueRange)) {
+        std::vector<AudioValueRange> ranges(rateSize / sizeof(AudioValueRange));
+        if (AudioObjectGetPropertyData(device, &rateKey, 0, nullptr, &rateSize, ranges.data()) == noErr) {
+            ranges.resize(rateSize / sizeof(AudioValueRange));
+            constexpr std::array<unsigned, 6> standardRates{44100, 48000, 88200, 96000, 176400, 192000};
+            for (const auto &r : ranges) {
+                if (std::abs(r.mMaximum - r.mMinimum) < 1.0 && r.mMinimum >= 8000.0 && r.mMinimum <= 384000.0) {
+                    [rateSet addObject:@(static_cast<unsigned>(std::lround(r.mMinimum)))];
+                } else {
+                    for (unsigned stdRate : standardRates) {
+                        if (stdRate + 0.5 >= r.mMinimum && stdRate - 0.5 <= r.mMaximum) {
+                            [rateSet addObject:@(stdRate)];
+                        }
+                    }
+                }
+            }
+        }
+    }
+    info.supportedRates = [rateSet.allObjects sortedArrayUsingSelector:@selector(compare:)];
+    return info;
 }
 
 struct Channel {
@@ -120,9 +368,9 @@ struct Level {
 };
 
 struct DownsampleFilter {
-    static constexpr unsigned taps = 65;
+    static constexpr unsigned taps = 129;
     // Keep the tail contiguous across callbacks so adjacent outputs can be
-    // filtered in parallel, without a wrap or gather on each of the 65 taps.
+    // filtered in parallel, without a wrap or gather on each of the 129 taps.
     static constexpr unsigned tail = 2 * (taps - 1);
     struct State {
         std::array<float, taps> kernel{};
@@ -243,6 +491,8 @@ struct IO {
         collect();
     }
     std::vector<Channel> outputChannels;
+    std::vector<StreamDecoder> inputDecoders;
+    bool allFloat32Native = true;
     std::atomic<bool> clipped{false};
     Level output;
 #ifdef PATCH_RIBBON_VERIFY
@@ -314,23 +564,44 @@ OSStatus capture(AudioObjectID, const AudioTimeStamp *, const AudioBufferList *i
     std::array<StereoFrame, blockSize> samples;
     for (const auto &feed : *list) {
         if (feed->retired.load(std::memory_order_relaxed)) continue;
-        auto left = channel(in, feed->srcL);
-        auto right = channel(in, feed->srcR);
-        unsigned frames = std::min(left.frames, right.frames);
         float peakL = 0, peakR = 0, sumL = 0, sumR = 0;
-        for (unsigned offset = 0; offset < frames; offset += blockSize) {
-            const unsigned count = std::min(blockSize, frames - offset);
-            for (unsigned n = 0; n < count; ++n) {
-                const float l = clean(left.samples[(offset + n) * left.stride]);
-                const float r = clean(right.samples[(offset + n) * right.stride]);
-                samples[n] = {l, r};
-                peakL = std::max(peakL, std::abs(l));
-                peakR = std::max(peakR, std::abs(r));
-                sumL += l * l;
-                sumR += r * r;
+        unsigned frames = 0;
+        if (io.allFloat32Native) {
+            auto left = channel(in, feed->srcL);
+            auto right = channel(in, feed->srcR);
+            frames = std::min(left.frames, right.frames);
+            for (unsigned offset = 0; offset < frames; offset += blockSize) {
+                const unsigned count = std::min(blockSize, frames - offset);
+                for (unsigned n = 0; n < count; ++n) {
+                    const float l = clean(left.samples[(offset + n) * left.stride]);
+                    const float r = clean(right.samples[(offset + n) * right.stride]);
+                    samples[n] = {l, r};
+                    peakL = std::max(peakL, std::abs(l));
+                    peakR = std::max(peakR, std::abs(r));
+                    sumL += l * l;
+                    sumR += r * r;
+                }
+                feed->antiAlias.process(samples.data(), count);
+                feed->ring.push(samples.data(), count, feed->overruns);
             }
-            feed->antiAlias.process(samples.data(), count);
-            feed->ring.push(samples.data(), count, feed->overruns);
+        } else {
+            auto left = decodedChannel(in, io.inputDecoders, feed->srcL);
+            auto right = decodedChannel(in, io.inputDecoders, feed->srcR);
+            frames = std::min(left.frames, right.frames);
+            for (unsigned offset = 0; offset < frames; offset += blockSize) {
+                const unsigned count = std::min(blockSize, frames - offset);
+                for (unsigned n = 0; n < count; ++n) {
+                    const float l = clean(decodeSample(left, offset + n));
+                    const float r = clean(decodeSample(right, offset + n));
+                    samples[n] = {l, r};
+                    peakL = std::max(peakL, std::abs(l));
+                    peakR = std::max(peakR, std::abs(r));
+                    sumL += l * l;
+                    sumR += r * r;
+                }
+                feed->antiAlias.process(samples.data(), count);
+                feed->ring.push(samples.data(), count, feed->overruns);
+            }
         }
         feed->input.set(peakL, peakR, sumL, sumR, std::max(frames, 1u));
     }
@@ -480,6 +751,8 @@ OSStatus startOutput(IO &io) {
     format.mFramesPerPacket = 1;
     format.mChannelsPerFrame = io.channels;
     format.mBitsPerChannel = 32;
+    UInt32 deviceFrames = property<UInt32>(io.device, kAudioDevicePropertyBufferFrameSize, 512);
+    UInt32 maxFramesPerSlice = std::max<UInt32>(4096u, deviceFrames * 2u);
     OSStatus status = AudioComponentInstanceNew(component, &io.unit);
     if (status == noErr) status = AudioUnitSetProperty(io.unit, kAudioOutputUnitProperty_EnableIO,
         kAudioUnitScope_Input, 1, &disabled, sizeof(disabled));
@@ -489,6 +762,8 @@ OSStatus startOutput(IO &io) {
         kAudioUnitScope_Global, 0, &io.device, sizeof(io.device));
     if (status == noErr) status = AudioUnitSetProperty(io.unit, kAudioUnitProperty_StreamFormat,
         kAudioUnitScope_Input, 0, &format, sizeof(format));
+    if (status == noErr) status = AudioUnitSetProperty(io.unit, kAudioUnitProperty_MaximumFramesPerSlice,
+        kAudioUnitScope_Global, 0, &maxFramesPerSlice, sizeof(maxFramesPerSlice));
     if (status == noErr) status = AudioUnitSetProperty(io.unit, kAudioUnitProperty_SetRenderCallback,
         kAudioUnitScope_Input, 0, &callback, sizeof(callback));
     if (status == noErr) status = AudioUnitInitialize(io.unit);
@@ -623,7 +898,9 @@ bool verifyCallbackMix() {
     if (std::abs(filterResponse(96000, 48000, 20000)) > 0.6 ||
         filterResponse(96000, 48000, 30000) > -65 ||
         filterResponse(48000, 44100, 23800) > -55 ||
-        filterResponse(192000, 48000, 40000) > -60) return false;
+        filterResponse(192000, 48000, 40000) > -60 ||
+        std::abs(filterResponse(192000, 44100, 18000)) > 0.5 ||
+        filterResponse(192000, 44100, 26100) > -65) return false;
     constexpr unsigned frames = 128;
     auto a = std::make_shared<Feed>(), b = std::make_shared<Feed>(), c = std::make_shared<Feed>();
     auto &first = *a, &second = *b, &split = *c;
@@ -665,6 +942,58 @@ bool verifyCallbackMix() {
     const auto near = [](float value, float expected) { return std::abs(value - expected) < 0.002; };
     if (!near(summed[0], 0) || !near(summed[1], 0) || !near(summed[2], 0.50f) ||
         !near(summed[3], -0.30f) || !near(splitOut[0], 0.20f) || !near(splitOut[1], -0.20f)) return false;
+
+    // Verify 16-bit, 24-bit packed, and 32-bit integer capture decoding + 192 kHz -> 44.1 kHz resampling.
+    {
+        auto hiFeed = std::make_shared<Feed>();
+        hiFeed->resampler.configure(192000, 44100, 3072);
+        hiFeed->antiAlias.configure(192000, 44100);
+        hiFeed->targetGain.store(1.0f);
+        IO hiSrc, hiDst;
+        hiSrc.rate = 192000;
+        hiSrc.channels = 2;
+        hiSrc.allFloat32Native = false;
+        hiSrc.inputDecoders = {{PcmKind::Int24Packed, false, 2, 6, 3, 24}};
+        hiSrc.publish({hiFeed});
+        hiDst.rate = 44100;
+        hiDst.channels = 2;
+        hiDst.safeMute = std::make_shared<std::atomic<bool>>(false);
+        hiDst.outputChannels.resize(2);
+        hiDst.publish({hiFeed});
+
+        constexpr unsigned srcBlock = 1024, dstBlock = 235;
+        std::vector<uint8_t> packed24(srcBlock * 6);
+        const int32_t pos24 = static_cast<int32_t>(std::lround(0.25 * 8388608.0));
+        const int32_t neg24 = static_cast<int32_t>(std::lround(-0.125 * 8388608.0));
+        for (unsigned n = 0; n < srcBlock; ++n) {
+            uint32_t uL = static_cast<uint32_t>(pos24) & 0xFFFFFFu;
+            uint32_t uR = static_cast<uint32_t>(neg24) & 0xFFFFFFu;
+            packed24[n * 6 + 0] = static_cast<uint8_t>(uL & 0xFF);
+            packed24[n * 6 + 1] = static_cast<uint8_t>((uL >> 8) & 0xFF);
+            packed24[n * 6 + 2] = static_cast<uint8_t>((uL >> 16) & 0xFF);
+            packed24[n * 6 + 3] = static_cast<uint8_t>(uR & 0xFF);
+            packed24[n * 6 + 4] = static_cast<uint8_t>((uR >> 8) & 0xFF);
+            packed24[n * 6 + 5] = static_cast<uint8_t>((uR >> 16) & 0xFF);
+        }
+        std::vector<float> out44(dstBlock * 2, 0.0f);
+        AudioBufferList in24{1, {{2, static_cast<UInt32>(packed24.size()), packed24.data()}}};
+        AudioBufferList out44Buf{1, {{2, static_cast<UInt32>(out44.size() * sizeof(float)), out44.data()}}};
+        for (unsigned p = 0; p < 3; ++p) capture(0, nullptr, &in24, nullptr, nullptr, nullptr, &hiSrc);
+        for (unsigned i = 0; i < 24; ++i) {
+            capture(0, nullptr, &in24, nullptr, nullptr, nullptr, &hiSrc);
+            render(0, nullptr, nullptr, nullptr, &out44Buf, nullptr, &hiDst);
+        }
+        if (hiFeed->overruns.load() || hiFeed->underruns.load() || hiFeed->resets.load()) return false;
+        if (std::abs(out44[200] - 0.25f) > 0.005f || std::abs(out44[201] - (-0.125f)) > 0.005f) return false;
+
+        // Verify Int24In32High masks off dirty low 8 padding bits.
+        uint32_t dirtyHigh24 = (static_cast<uint32_t>(pos24) << 8) | 0xFFu;
+        AudioBufferList dirtyBuf{1, {{1, sizeof(dirtyHigh24), &dirtyHigh24}}};
+        std::vector<StreamDecoder> highDec{{PcmKind::Int24In32High, false, 1, 4, 4, 24}};
+        float decodedHigh24 = decodeSample(decodedChannel(&dirtyBuf, highDec, 0), 0);
+        if (std::abs(decodedHigh24 - 0.25f) > 1e-6f) return false;
+    }
+
     muted->store(true);
     for (unsigned i = 0; i < 8; ++i) tick();
     return std::all_of(summed.begin(), summed.end(), [](float sample) { return sample == 0; }) &&
@@ -689,12 +1018,16 @@ using Bindings = std::unordered_map<std::string, Binding>;
 
 NSString *deviceKey(NSDictionary *endpoint, UInt32 scope) {
     AudioObjectID object = [endpoint[@"object"] unsignedIntValue];
-    NSMutableString *key = [NSMutableString stringWithFormat:@"%@:%@:%@:%@", endpoint[@"id"],
-                            endpoint[@"object"], endpoint[@"sampleRate"], endpoint[@"channels"]];
+    NSMutableString *key = [NSMutableString stringWithFormat:@"%@:%@:%@:%@:%@", endpoint[@"id"],
+                            endpoint[@"object"], endpoint[@"sampleRate"], endpoint[@"channels"],
+                            endpoint[@"bitDepth"] ?: @32];
     for (auto stream : objectList(object, kAudioDevicePropertyStreams, scope)) {
         auto f = property<AudioStreamBasicDescription>(stream, kAudioStreamPropertyVirtualFormat);
-        [key appendFormat:@":%u/%u/%u/%u/%u", stream, f.mFormatID, f.mFormatFlags,
-            f.mChannelsPerFrame, f.mBytesPerFrame];
+        auto pf = property<AudioStreamBasicDescription>(stream, kAudioStreamPropertyPhysicalFormat);
+        [key appendFormat:@":%u/%u/%u/%u/%u/%u/%u/%u/%u/%u",
+            stream, f.mFormatID, f.mFormatFlags, f.mBitsPerChannel, f.mChannelsPerFrame, f.mBytesPerFrame,
+            static_cast<unsigned>(std::lround(f.mSampleRate)),
+            pf.mFormatFlags, pf.mBitsPerChannel, pf.mBytesPerFrame];
     }
     return key;
 }
@@ -746,13 +1079,23 @@ double callbackAge(const IO &io) {
         NSString *name = stringProperty(object, kAudioObjectPropertyName);
         auto transport = property<UInt32>(object, kAudioDevicePropertyTransportType);
         if (!uid.length || (transport == kAudioDeviceTransportTypeAggregate && [name isEqual:@"Patch Ribbon Capture"])) continue;
+        unsigned rate = nominalRate(object);
+        auto fmt = endpointFormatInfo(object, scope, rate);
+        BOOL isPatchRibbonCable = [uid hasPrefix:@"com.patchribbon.cable."] ||
+            [name localizedCaseInsensitiveContainsString:@"Patch Ribbon Cable"];
         [endpoints addObject:@{
             @"id": uid, @"name": name,
-            @"channels": @(channels), @"sampleRate": @(nominalRate(object)),
+            @"channels": @(channels), @"sampleRate": @(rate),
+            @"bitDepth": @(fmt.bitDepth), @"isFloat": @(fmt.isFloat),
+            @"sampleFormat": fmt.isFloat ? @"float" : @"int",
+            @"supportedSampleRates": fmt.supportedRates, @"supportedBitDepths": fmt.supportedBitDepths,
             @"isDefault": @(object == defaultDevice),
-            @"isVirtual": @(transport == kAudioDeviceTransportTypeVirtual ||
+            @"isPatchRibbonCable": @(isPatchRibbonCable),
+            @"isVirtual": @(isPatchRibbonCable ||
+                            transport == kAudioDeviceTransportTypeVirtual ||
                             transport == kAudioDeviceTransportTypeAggregate),
-            @"object": @(object), @"members": aggregateMembers(object), @"bufferFrames": @(property<UInt32>(object, kAudioDevicePropertyBufferFrameSize)),
+            @"object": @(object), @"members": aggregateMembers(object),
+            @"bufferFrames": @(property<UInt32>(object, kAudioDevicePropertyBufferFrameSize)),
         }];
     }
     return endpoints;
@@ -819,7 +1162,8 @@ double callbackAge(const IO &io) {
                 held->rate = nominalRate(held->device);
                 auto scope = output ? kAudioDevicePropertyScopeOutput : kAudioDevicePropertyScopeInput;
                 held->channels = channelCount(held->device, scope);
-                if (!held->rate || !held->channels || (!output && !floatStreams(held->device, scope))) {
+                if (!held->rate || !held->channels ||
+                    (!output && !inspectCaptureStreams(held->device, scope, held->inputDecoders, held->allFloat32Native))) {
                     status = kAudioHardwareUnsupportedOperationError;
                 } else if (output) {
                     held->outputChannels.resize(held->channels);
@@ -847,7 +1191,8 @@ double callbackAge(const IO &io) {
         const bool retryFailed = status != noErr && status != pending &&
             NSProcessInfo.processInfo.systemUptime - io->requestedAt > 10;
         const bool stalled = running && callbackAge(*io) > 2.5;
-        const bool rateChanged = running && io->aggregate && nominalRate(io->device) != io->rate;
+        const bool rateChanged = running && io->device != kAudioObjectUnknown &&
+            nominalRate(io->device) != io->rate;
         if (!stalled && !rateChanged && !retryFailed) {
             next.emplace(key, io);
             return io;
@@ -969,7 +1314,7 @@ double callbackAge(const IO &io) {
             statuses[identifier] = routeError(@"channel_unavailable", @"The selected channel pair is unavailable.");
             continue;
         }
-        if (source->rate > 4.0 * output->rate || output->rate > 4.0 * source->rate) {
+        if (source->rate > 8.0 * output->rate || output->rate > 8.0 * source->rate) {
             statuses[identifier] = routeError(@"error", @"This pair of sample rates is outside the supported conversion range.");
             continue;
         }
@@ -986,7 +1331,18 @@ double callbackAge(const IO &io) {
             f->srcR = srcR;
             f->dstL = dstL;
             f->dstR = dstR;
-            f->resampler.configure(source->rate, output->rate);
+            const unsigned srcBuf = input ? ([input[@"bufferFrames"] unsignedIntValue] ?: 512u)
+                                          : property<UInt32>(source->device, kAudioDevicePropertyBufferFrameSize, 512);
+            const unsigned dstBuf = [dest[@"bufferFrames"] unsignedIntValue] ?: 512u;
+            const std::size_t timePrefill = (static_cast<std::size_t>(source->rate) * 16) / 1000;
+            const std::size_t dstDrainInSrc = static_cast<std::size_t>(
+                std::ceil(static_cast<double>(dstBuf) * source->rate / std::max(output->rate, 1u)));
+            const std::size_t callbackFloor = std::max<std::size_t>(srcBuf, dstDrainInSrc) + 256;
+            const std::size_t prefill = std::clamp<std::size_t>(
+                std::max({kDefaultPrefill, timePrefill, callbackFloor}),
+                kDefaultPrefill,
+                kRingCapacity / 4);
+            f->resampler.configure(source->rate, output->rate, prefill);
             f->antiAlias.configure(source->rate, output->rate);
             f->hardSilence.store(hardware);
             binding.feed = std::move(f);
@@ -994,7 +1350,8 @@ double callbackAge(const IO &io) {
         lists[source.get()].push_back(binding.feed);
         lists[output.get()].push_back(binding.feed);
         bindings.emplace(utf8(identifier), std::move(binding));
-        statuses[identifier] = @{@"sampleRate": @(output->rate), @"bufferFrames": dest[@"bufferFrames"],
+        statuses[identifier] = @{@"sampleRate": @(output->rate), @"sourceSampleRate": @(source->rate),
+            @"bufferFrames": dest[@"bufferFrames"],
             @"srcChL": @(srcL), @"srcChR": @(srcR), @"destChL": @(dstL), @"destChR": @(dstR)};
     }
 
@@ -1077,8 +1434,10 @@ double callbackAge(const IO &io) {
         if (sourceStale || outputStale) status[@"reason"] = sourceStale
             ? @"Waiting for Core Audio capture to recover." : @"Waiting for Core Audio playback to recover.";
         status[@"measuredFillFrames"] = @(feed.fill.load());
-        double rate = [status[@"sampleRate"] doubleValue];
-        status[@"latencyMs"] = @(rate ? 1000.0 * feed.fill.load() / rate : 0);
+        const double srcRate = (binding.source && binding.source->rate)
+            ? static_cast<double>(binding.source->rate)
+            : [status[@"sampleRate"] doubleValue];
+        status[@"latencyMs"] = @(srcRate > 0 ? 1000.0 * feed.fill.load() / srcRate : 0);
         status[@"underruns"] = @(feed.underruns.load());
         status[@"overruns"] = @(feed.overruns.load());
         status[@"hardResets"] = @(feed.resets.load());

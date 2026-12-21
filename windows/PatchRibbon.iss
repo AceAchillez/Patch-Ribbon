@@ -1,6 +1,6 @@
 ; Patch Ribbon Windows 11 x64 Installer (Inno Setup 6)
 #define MyAppName "Patch Ribbon"
-#define MyAppVersion "0.4.0"
+#define MyAppVersion "0.5.0"
 #define MyAppPublisher "Patch Ribbon"
 #define MyAppURL "https://github.com/AceAchillez/Patch-Ribbon"
 #define MyAppExeName "PatchRibbon.exe"
@@ -41,6 +41,9 @@ Name: "english"; MessagesFile: "compiler:Default.isl"
 
 [Tasks]
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"
+#ifdef CableDriverDir
+Name: "cableaddon"; Description: "Install optional Patch Ribbon Virtual Audio Cable driver (requires Administrator)"; GroupDescription: "Optional Add-ons:"; Flags: unchecked
+#endif
 
 [Files]
 Source: "{#BuildDir}\PatchRibbon.exe"; DestDir: "{app}"; Flags: ignoreversion
@@ -53,9 +56,13 @@ Source: "{#BuildDir}\iconengines\*.dll"; DestDir: "{app}\iconengines"; Flags: ig
 Source: "{#BuildDir}\styles\*.dll"; DestDir: "{app}\styles"; Flags: ignoreversion
 Source: "{#BuildDir}\imageformats\*.dll"; DestDir: "{app}\imageformats"; Flags: ignoreversion
 Source: "{#BuildDir}\patch-ribbon.exe"; DestDir: "{app}\cli"; Flags: ignoreversion
+Source: "{#BuildDir}\patch-ribbon-cable.exe"; DestDir: "{app}\cli"; Flags: ignoreversion
 Source: "{#BuildDir}\msvcp140*.dll"; DestDir: "{app}\cli"; Flags: ignoreversion
 Source: "{#BuildDir}\concrt140.dll"; DestDir: "{app}\cli"; Flags: ignoreversion
 Source: "{#BuildDir}\vcruntime140*.dll"; DestDir: "{app}\cli"; Flags: ignoreversion
+#ifdef CableDriverDir
+Source: "{#CableDriverDir}\*"; DestDir: "{app}\drivers\PatchRibbonCable"; Flags: ignoreversion recursesubdirs createallsubdirs
+#endif
 Source: "..\Patch-Ribbon-User-Manual.pdf"; DestDir: "{app}"; Flags: ignoreversion
 
 Source: "..\licenses\*.txt"; DestDir: "{app}\licenses"; Flags: ignoreversion
@@ -66,4 +73,7 @@ Name: "{autoprograms}\{#MyAppName} User Manual"; Filename: "{app}\Patch-Ribbon-U
 Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; Tasks: desktopicon
 
 [Run]
+#ifdef CableDriverDir
+Filename: "{app}\cli\patch-ribbon-cable.exe"; Parameters: "install ""{app}\drivers\PatchRibbonCable"""; StatusMsg: "Installing optional Patch Ribbon Virtual Audio Cable driver..."; Verb: "runas"; Flags: shellexec runhidden waituntilterminated; Tasks: cableaddon
+#endif
 Filename: "{app}\{#MyAppExeName}"; Description: "{cm:LaunchProgram,{#StringChange(MyAppName, '&', '&&')}}"; Flags: nowait postinstall skipifsilent

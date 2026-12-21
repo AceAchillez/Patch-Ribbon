@@ -1,4 +1,5 @@
 #include "../native/Desk.hpp"
+#include "cable_manager.hpp"
 #include "engine.hpp"
 #include <dwmapi.h>
 #include <shellapi.h>
@@ -29,10 +30,44 @@ QJsonValue convert(const Json& v) {
 
 class WindowsEngine final : public Engine, public QAbstractNativeEventFilter {
     RoutingEngine audio;
+    Object cachedCableAddon;
+    std::atomic<bool> cableRefreshRequested{true};
+    uint64_t lastCableDeviceGen = 0;
+    std::size_t lastCableOutCount = 0;
+    std::size_t lastCableInCount = 0;
+    bool lastCableBusy = false;
     HWND hwnd = nullptr;
     bool registered = false;
+    // Declared last so ~CableManager joins its background thread before audio/flags tear down.
+    CableManager cableManager;
+
+    Object currentCableAddon() {
+        std::vector<Endpoint> outputs;
+        std::vector<Endpoint> inputs;
+        const uint64_t devGen = audio.getCachedEndpoints(outputs, inputs);
+        const bool busyNow = cableManager.isBusy();
+        const bool requested = cableRefreshRequested.exchange(false, std::memory_order_acq_rel);
+
+        if (requested || cachedCableAddon.isEmpty() ||
+            devGen != lastCableDeviceGen ||
+            outputs.size() != lastCableOutCount ||
+            inputs.size() != lastCableInCount ||
+            busyNow != lastCableBusy) {
+            cachedCableAddon = convert(cableManager.statusJson(outputs, inputs)).toObject();
+            lastCableDeviceGen = devGen;
+            lastCableOutCount = outputs.size();
+            lastCableInCount = inputs.size();
+            lastCableBusy = busyNow;
+        }
+        return cachedCableAddon;
+    }
+
 public:
-    WindowsEngine() {
+    WindowsEngine()
+        : cableManager([this] {
+              audio.requestDeviceRefresh();
+              cableRefreshRequested.store(true, std::memory_order_release);
+          }) {
         if (qApp->arguments().mid(1) == QStringList{"--resume-saved-routes"}) audio.setPanicMute(false);
     }
 
@@ -69,6 +104,7 @@ public:
     Object state() override {
         auto s = convert(audio.getFullStateJson()).toObject();
         s["globalHotkeyActive"] = registered;
+        s["cableAddon"] = currentCableAddon();
         return s;
     }
     Object meters() override { return convert(audio.getMetersJson()).toObject(); }
@@ -105,6 +141,22 @@ public:
         else if (cmd == "saveSnapshot") audio.saveSnapshot(num(msg,"slot"),str(msg,"name").toStdString());
         else if (cmd == "recallSnapshot") audio.recallSnapshot(num(msg,"slot"));
         else if (cmd == "clearSnapshot") audio.clearSnapshot(num(msg,"slot"));
+        else if (cmd == "installCableAddon") {
+            std::wstring err;
+            cableManager.installBundledDriver(hwnd, flag(msg,"allowTestSigned"), err);
+            cableRefreshRequested.store(true, std::memory_order_release);
+        } else if (cmd == "uninstallCableAddon") {
+            std::wstring err;
+            cableManager.uninstallDriver(hwnd, err);
+            cableRefreshRequested.store(true, std::memory_order_release);
+        } else if (cmd == "configureCableAddon") {
+            std::wstring note;
+            cableManager.configureAddon(num(msg,"cableCount"), num(msg,"channelsPerCable"), note);
+            cableRefreshRequested.store(true, std::memory_order_release);
+        } else if (cmd == "refreshCableStatus") {
+            audio.requestDeviceRefresh();
+            cableRefreshRequested.store(true, std::memory_order_release);
+        }
     }
 };
 } // namespace

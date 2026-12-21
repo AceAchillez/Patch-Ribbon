@@ -113,7 +113,7 @@ void RouteCard::sync(const Object& r) {
     const auto ep = lookup(outputs,dest);
     Options opts;
     if (ep.isEmpty()) opts.append({dest,str(r,"destName")+" (offline)"});
-    for (QJsonValue o : outputs) opts.append({o["id"].toString(),o["name"].toString()+(o["isVirtual"].toBool() ? " [VIRTUAL]" : "")});
+    for (QJsonValue o : outputs) opts.append({o["id"].toString(),o["name"].toString()+endpointBadge(o.toObject(),true)});
     fill(out,opts,dest);
     pause->setText(flag(r,"enabled") ? "Ⅱ" : "▶");
     highlight(pause,flag(r,"enabled"));
@@ -205,7 +205,7 @@ void Desk::quickOptions() {
     if (dest.isEmpty()) dst.push_back({"",choice.isEmpty() ? "No outputs available" : "Saved output offline"});
     for (QJsonValue o : state["outputs"].toArray()) {
         dst.append({o["id"].toString(),QString("%1 (%2ch)%3").arg(o["name"].toString()).arg(o["channels"].toInt())
-            .arg(o["isVirtual"].toBool() ? " \u00b7 VIRTUAL" : "") +
+            .arg(endpointBadge(o.toObject(),false)) +
             (picked["endpointId"]==o["id"] ? " - already playing here" : "")});
     }
     fill(output,dst,str(dest,"id"));
@@ -220,6 +220,10 @@ void Desk::quickOptions() {
 #endif
     Object mic;
     for (const auto& s : inputs) if (s["sourceKind"]=="capture" && (mic.isEmpty() || flag(s,"isDefault"))) mic=s;
+    const auto virtCable = preferredVirtualCable(state["outputs"].toArray());
+    const Object discordSrc = !playing.isEmpty() ? playing : mic;
+    presets[3]->setEnabled(virtCable.isEmpty() || !discordSrc.isEmpty());
+    const int cardTextW = std::max(145,(width()-(width()<1050 ? 213 : 276)-140)/2);
     auto card=[&](int index,QString from,Object to) {
         auto b=presets[index];
         auto title=b->accessibleName();
@@ -227,13 +231,30 @@ void Desk::quickOptions() {
             to.isEmpty() ? QString("Choose an available output") : from+"\n\u2192 "+str(to,"name");
         b->setToolTip(title+"\n"+detail);
         auto lines=detail.split('\n');
-        for (auto& text : lines) text=b->fontMetrics().elidedText(text,Qt::ElideRight,
-            std::max(105,(width()-(width()<1050 ? 213 : 276)-215)/3)).replace("&","&&");
-        b->setText(title+"\n\n"+lines.join('\n')+(index && b->isEnabled() ? "\nStarts muted" : ""));
+        for (auto& text : lines) text=b->fontMetrics().elidedText(text,Qt::ElideRight,cardTextW).replace("&","&&");
+        const QString heading = b->property("cardTitle").toString();
+        b->setText(heading+"\n\n"+lines.join('\n')+(index && b->isEnabled() ? "\nStarts muted" : ""));
     };
     card(0,str(playing,"sourceName"),alternate);
     card(1,str(mic,"sourceName"),dest);
     card(2,"System audio",dest);
+    {
+        auto b=presets[3];
+        const QString heading = b->property("cardTitle").toString();
+        QString detail;
+        if (virtCable.isEmpty()) {
+            detail="Install optional Patch Ribbon Cable add-on \u2192";
+        } else {
+            const auto cableName = str(virtCable,"name");
+            detail = discordSrc.isEmpty()
+                ? QString("Play audio or connect a mic\nSet Discord/OBS mic to %1").arg(cableName)
+                : QString("%1 \u2192 %2\nSet Discord/OBS mic to %2").arg(str(discordSrc,"sourceName"),cableName);
+        }
+        b->setToolTip(heading+"\n"+detail);
+        auto lines=detail.split('\n');
+        for (auto& text : lines) text=b->fontMetrics().elidedText(text,Qt::ElideRight,cardTextW).replace("&","&&");
+        b->setText(heading+"\n\n"+lines.join('\n'));
+    }
 }
 
 void Desk::recipe(int index) {
@@ -252,14 +273,31 @@ void Desk::recipe(int index) {
         }
         return;
     }
-    Object src = all.first();
-    if (index==1) {
-        src={};
-        for (auto input : all) if (input["sourceKind"]=="capture") {
-            if (src.isEmpty() || flag(input,"isDefault")) src=input;
+    if (index==3) {
+        auto virt = preferredVirtualCable(endpoints);
+        if (virt.isEmpty()) {
+            cables();
+            return;
         }
+        Object src;
+        for (const auto& s : all) if (flag(s,"active")) { src = s; break; }
+        if (src.isEmpty()) {
+            for (const auto& s : all) if (s["sourceKind"]=="capture" && (src.isEmpty() || flag(s,"isDefault"))) src = s;
+        }
+        if (src.isEmpty()) return;
+        choice = str(virt,"id");
+        add(src,virt);
+        return;
     }
     if (index==1 || index==2) {
+        if (all.isEmpty()) return;
+        Object src = all.first();
+        if (index==1) {
+            src={};
+            for (auto input : all) if (input["sourceKind"]=="capture") {
+                if (src.isEmpty() || flag(input,"isDefault")) src=input;
+            }
+        }
         add(src,lookup(endpoints,output->currentData().toString()));
         return;
     }
@@ -284,7 +322,7 @@ void Desk::setupSimple() {
     bar->addWidget(source,1);
     bar->addWidget(label("→","aqua"));
     bar->addWidget(output,1);
-    bar->addWidget(create=button("＋  Create Route","Create route",[this]{ recipe(3); },"primary"));
+    bar->addWidget(create=button("＋  Create Route","Create route",[this]{ recipe(4); },"primary"));
     bar->addWidget(clear=button("Clear All","Clear all routes",[this]{ clearRoutes(); }));
     cards->addWidget(quick);
     buses = new QWidget;
@@ -292,7 +330,7 @@ void Desk::setupSimple() {
     busLayout->setContentsMargins(0,0,0,0);
     cards->addWidget(buses);
     recipes = panel("panel");
-    auto stage = stack(recipes,22,18);
+    auto stage = stack(recipes,22,14);
     auto header = row(nullptr);
     auto intro = stack(nullptr);
     intro->addWidget(label("Start with a Patch Recipe","heading"));
@@ -301,17 +339,29 @@ void Desk::setupSimple() {
     intro->addWidget(hint);
     header->addLayout(intro,1);
     auto art = label("");
-    art->setPixmap(QIcon(":/recipe.svg").pixmap(176,110));
+    art->setPixmap(QIcon(":/recipe.svg").pixmap(176,100));
     header->addWidget(art);
     stage->addLayout(header);
-    auto list = row(nullptr,0,10);
+    auto list = new QGridLayout;
+    list->setContentsMargins(0,0,0,0);
+    list->setSpacing(10);
+    list->setColumnStretch(0,1);
+    list->setColumnStretch(1,1);
     stage->addLayout(list);
-    for (const QString& text : QStringList{"Route Active App","Monitor Mic Safely","Capture System Audio"}) {
+    struct RecipeDef { QString title; QString accessible; };
+    const QList<RecipeDef> defs{
+        {"Route Active App","Route Active App"},
+        {"Monitor Mic Safely","Monitor Mic Safely"},
+        {"Capture System Audio","Capture System Audio"},
+        {"Route to Discord / OBS","Route to Discord or OBS"}
+    };
+    for (const auto& def : defs) {
         int index = presets.size();
-        auto b = button(text,text.section('\n',0,0),[this,index]{ recipe(index); },"recipe");
+        auto b = button(def.title,def.accessible,[this,index]{ recipe(index); },"recipe");
+        b->setProperty("cardTitle",def.title);
         b->setSizePolicy(QSizePolicy::Ignored,QSizePolicy::Preferred);
-        b->setMinimumHeight(110);
-        list->addWidget(b,1);
+        b->setMinimumHeight(92);
+        list->addWidget(b,index/2,index%2);
         presets.append(b);
     }
     cards->addWidget(recipes);

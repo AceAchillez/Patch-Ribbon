@@ -1,0 +1,183 @@
+; Patch Ribbon Windows 11 Virtual Audio Cable — Universal WDM / WaveRT INF
+; Targets Windows 11 x64 (Build 22000+), DirId 13 DriverStore Run-From-Store Layout
+
+[Version]
+Signature   = "$WINDOWS NT$"
+Class       = MEDIA
+ClassGUID   = {4d36e96c-e325-11ce-bfc1-08002be10318}
+Provider    = %ProviderName%
+DriverVer   = 12/21/2026,0.5.0.0
+CatalogFile = PatchRibbonCable.cat
+PnpLockDown = 1
+
+[SignatureAttributes]
+PatchRibbonCable.sys = SignatureAttributes.DRM
+
+[SignatureAttributes.DRM]
+DRMLevel = 1300
+PETrust  = true
+
+[SourceDisksNames]
+222 = %DiskDesc%,,,
+
+[SourceDisksFiles]
+PatchRibbonCable.sys = 222
+
+[DestinationDirs]
+DefaultDestDir            = 13
+PatchRibbonCable.CopyList = 13
+
+[Manufacturer]
+%MfgName% = PatchRibbonCable, NTamd64.10.0...22000
+
+[PatchRibbonCable.NTamd64.10.0...22000]
+%DeviceDesc% = PatchRibbonCable.Install, ROOT\PatchRibbonCable
+
+; ============================================================================
+; Installation Sections (Universal Audio Driver / DirId 13)
+; ============================================================================
+
+[PatchRibbonCable.Install.NT]
+Include   = ks.inf, wdmaudio.inf
+Needs     = KS.Registration, WDMAUDIO.Registration
+CopyFiles = PatchRibbonCable.CopyList
+AddReg    = PatchRibbonCable.AddReg
+
+[PatchRibbonCable.CopyList]
+PatchRibbonCable.sys
+
+[PatchRibbonCable.AddReg]
+HKR,,AssociatedFilters,,"wdmaud,swmidi,redbook"
+HKR,,Driver,,PatchRibbonCable.sys
+HKR,Drivers,SubClasses,,"wave,mixer"
+HKR,Drivers\wave\wdmaud.drv,Driver,,wdmaud.drv
+HKR,Drivers\mixer\wdmaud.drv,Driver,,wdmaud.drv
+HKR,Drivers\wave\wdmaud.drv,Description,,%DeviceDesc%
+HKR,Drivers\mixer\wdmaud.drv,Description,,%DeviceDesc%
+
+[PatchRibbonCable.Install.NT.Services]
+AddService = PatchRibbonCable, 0x00000002, PatchRibbonCable.Service
+
+[PatchRibbonCable.Service]
+DisplayName   = %ServiceDesc%
+ServiceType   = 1               ; SERVICE_KERNEL_DRIVER
+StartType     = 3               ; SERVICE_DEMAND_START
+ErrorControl  = 1               ; SERVICE_ERROR_NORMAL
+ServiceBinary = %13%\PatchRibbonCable.sys
+
+; ============================================================================
+; KS Audio Interfaces — Cable A (In/Out) and Cable B (In/Out)
+; ============================================================================
+
+[PatchRibbonCable.Install.NT.Interfaces]
+; Cable A Render ("Patch Ribbon Cable A In")
+AddInterface = %KSCATEGORY_AUDIO%,    %KSNAME_WaveCableAIn%,  PR.I.WaveCableAIn
+AddInterface = %KSCATEGORY_RENDER%,   %KSNAME_WaveCableAIn%,  PR.I.WaveCableAIn
+AddInterface = %KSCATEGORY_REALTIME%, %KSNAME_WaveCableAIn%,  PR.I.WaveCableAIn
+AddInterface = %KSCATEGORY_AUDIO%,    %KSNAME_TopoCableAIn%,  PR.I.TopoCableAIn
+AddInterface = %KSCATEGORY_TOPOLOGY%, %KSNAME_TopoCableAIn%,  PR.I.TopoCableAIn
+
+; Cable A Capture ("Patch Ribbon Cable A Out")
+AddInterface = %KSCATEGORY_AUDIO%,    %KSNAME_WaveCableAOut%, PR.I.WaveCableAOut
+AddInterface = %KSCATEGORY_CAPTURE%,  %KSNAME_WaveCableAOut%, PR.I.WaveCableAOut
+AddInterface = %KSCATEGORY_REALTIME%, %KSNAME_WaveCableAOut%, PR.I.WaveCableAOut
+AddInterface = %KSCATEGORY_AUDIO%,    %KSNAME_TopoCableAOut%, PR.I.TopoCableAOut
+AddInterface = %KSCATEGORY_TOPOLOGY%, %KSNAME_TopoCableAOut%, PR.I.TopoCableAOut
+
+; Cable B Render ("Patch Ribbon Cable B In")
+AddInterface = %KSCATEGORY_AUDIO%,    %KSNAME_WaveCableBIn%,  PR.I.WaveCableBIn
+AddInterface = %KSCATEGORY_RENDER%,   %KSNAME_WaveCableBIn%,  PR.I.WaveCableBIn
+AddInterface = %KSCATEGORY_REALTIME%, %KSNAME_WaveCableBIn%,  PR.I.WaveCableBIn
+AddInterface = %KSCATEGORY_AUDIO%,    %KSNAME_TopoCableBIn%,  PR.I.TopoCableBIn
+AddInterface = %KSCATEGORY_TOPOLOGY%, %KSNAME_TopoCableBIn%,  PR.I.TopoCableBIn
+
+; Cable B Capture ("Patch Ribbon Cable B Out")
+AddInterface = %KSCATEGORY_AUDIO%,    %KSNAME_WaveCableBOut%, PR.I.WaveCableBOut
+AddInterface = %KSCATEGORY_CAPTURE%,  %KSNAME_WaveCableBOut%, PR.I.WaveCableBOut
+AddInterface = %KSCATEGORY_REALTIME%, %KSNAME_WaveCableBOut%, PR.I.WaveCableBOut
+AddInterface = %KSCATEGORY_AUDIO%,    %KSNAME_TopoCableBOut%, PR.I.TopoCableBOut
+AddInterface = %KSCATEGORY_TOPOLOGY%, %KSNAME_TopoCableBOut%, PR.I.TopoCableBOut
+
+[PR.I.WaveCableAIn]
+AddReg = PR.I.WaveCableAIn.AddReg
+[PR.I.WaveCableAIn.AddReg]
+HKR,,CLSID,,%Proxy.CLSID%
+HKR,,FriendlyName,,%CableAInName%
+
+[PR.I.TopoCableAIn]
+AddReg = PR.I.TopoCableAIn.AddReg
+[PR.I.TopoCableAIn.AddReg]
+HKR,,CLSID,,%Proxy.CLSID%
+HKR,,FriendlyName,,%CableAInTopoName%
+
+[PR.I.WaveCableAOut]
+AddReg = PR.I.WaveCableAOut.AddReg
+[PR.I.WaveCableAOut.AddReg]
+HKR,,CLSID,,%Proxy.CLSID%
+HKR,,FriendlyName,,%CableAOutName%
+
+[PR.I.TopoCableAOut]
+AddReg = PR.I.TopoCableAOut.AddReg
+[PR.I.TopoCableAOut.AddReg]
+HKR,,CLSID,,%Proxy.CLSID%
+HKR,,FriendlyName,,%CableAOutTopoName%
+
+[PR.I.WaveCableBIn]
+AddReg = PR.I.WaveCableBIn.AddReg
+[PR.I.WaveCableBIn.AddReg]
+HKR,,CLSID,,%Proxy.CLSID%
+HKR,,FriendlyName,,%CableBInName%
+
+[PR.I.TopoCableBIn]
+AddReg = PR.I.TopoCableBIn.AddReg
+[PR.I.TopoCableBIn.AddReg]
+HKR,,CLSID,,%Proxy.CLSID%
+HKR,,FriendlyName,,%CableBInTopoName%
+
+[PR.I.WaveCableBOut]
+AddReg = PR.I.WaveCableBOut.AddReg
+[PR.I.WaveCableBOut.AddReg]
+HKR,,CLSID,,%Proxy.CLSID%
+HKR,,FriendlyName,,%CableBOutName%
+
+[PR.I.TopoCableBOut]
+AddReg = PR.I.TopoCableBOut.AddReg
+[PR.I.TopoCableBOut.AddReg]
+HKR,,CLSID,,%Proxy.CLSID%
+HKR,,FriendlyName,,%CableBOutTopoName%
+
+; ============================================================================
+; Localizable Strings & Constants
+; ============================================================================
+
+[Strings]
+ProviderName      = "Patch Ribbon"
+MfgName           = "Patch Ribbon"
+DiskDesc          = "Patch Ribbon Virtual Audio Cable Driver Package"
+DeviceDesc        = "Patch Ribbon Virtual Audio Cable"
+ServiceDesc       = "Patch Ribbon Virtual Audio Cable Driver"
+
+CableAInName      = "Patch Ribbon Cable A In"
+CableAInTopoName  = "Patch Ribbon Cable A In Topology"
+CableAOutName     = "Patch Ribbon Cable A Out"
+CableAOutTopoName = "Patch Ribbon Cable A Out Topology"
+CableBInName      = "Patch Ribbon Cable B In"
+CableBInTopoName  = "Patch Ribbon Cable B In Topology"
+CableBOutName     = "Patch Ribbon Cable B Out"
+CableBOutTopoName = "Patch Ribbon Cable B Out Topology"
+
+KSNAME_WaveCableAIn  = "WaveCableAIn"
+KSNAME_TopoCableAIn  = "TopoCableAIn"
+KSNAME_WaveCableAOut = "WaveCableAOut"
+KSNAME_TopoCableAOut = "TopoCableAOut"
+KSNAME_WaveCableBIn  = "WaveCableBIn"
+KSNAME_TopoCableBIn  = "TopoCableBIn"
+KSNAME_WaveCableBOut = "WaveCableBOut"
+KSNAME_TopoCableBOut = "TopoCableBOut"
+
+Proxy.CLSID          = "{17CCA71B-ECD7-11D0-B908-00A0C9223196}"
+KSCATEGORY_AUDIO     = "{6994AD04-93EF-11D0-A3CC-00A0C9223196}"
+KSCATEGORY_RENDER    = "{65E8773E-8F56-11D0-A3B9-00A0C9223196}"
+KSCATEGORY_CAPTURE   = "{65E8773D-8F56-11D0-A3B9-00A0C9223196}"
+KSCATEGORY_REALTIME  = "{EB115FFC-10C8-4964-831D-6DCB02E6F23F}"
+KSCATEGORY_TOPOLOGY  = "{DDA54A40-1E4C-11D1-A050-405705C10000}"

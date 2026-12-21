@@ -103,6 +103,24 @@ void Desk::settings() {
     bool registered=flag(state,"globalHotkeyActive");
     layout->addWidget(label(shortcut+(registered ? " · ACTIVE" : " · UNAVAILABLE"),registered ? "aqua" : "alert"));
     layout->addWidget(label("Closing the window keeps routes running.\nReopen Patch Ribbon from the "+location+".","hint"));
+    auto cableTile=panel("tile");
+    auto cableRow=row(cableTile,10,10);
+    auto cableMeta=stack(nullptr,0,2);
+    cableMeta->addWidget(label("Patch Ribbon Cable Add-on","strong"));
+    const auto addon=state["cableAddon"].toObject();
+    const bool cableActive=flag(addon,"active");
+    const bool cableInstalled=flag(addon,"installed");
+    const int cableCount=num(addon,"cableCount");
+    QString cableStatus=cableActive
+        ? (cableCount>0 ? QString("%1 cable%2 \u00b7 ACTIVE").arg(cableCount).arg(cableCount==1 ? "" : "s") : QString("ACTIVE"))
+        : cableInstalled ? QString("INSTALLED") : QString("Not installed (optional)");
+    cableMeta->addWidget(label(cableStatus,(cableActive || cableInstalled) ? "aqua" : "hint"));
+    cableRow->addLayout(cableMeta,1);
+    cableRow->addWidget(button("Manage Patch Cables\u2026","Manage Patch Cables",[this,d]{
+        d->accept();
+        cables();
+    }));
+    layout->addWidget(cableTile);
     auto actions=row(nullptr);
     actions->addWidget(button("Quit Patch Ribbon","Quit Patch Ribbon",[]{QCoreApplication::exit(0);},"danger"));
     actions->addStretch();

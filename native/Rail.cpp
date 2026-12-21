@@ -182,7 +182,8 @@ void Rail::sync(bool force) {
             QString sub;
             if (g==0) sub="Excludes Patch Ribbon · Starts muted";
             else if (g==3) sub=QString("%1ch · %2").arg(num(src,"channels")).arg(rate(num(src,"sampleRate")))
-                +(flag(src,"isDefault") ? " · Default" : "")+(flag(src,"isVirtual") ? " · Virtual" : "");
+                +(flag(src,"isDefault") ? " · Default" : "")
+                +(isPatchCable(src) ? " · Patch Cable" : (flag(src,"isVirtual") ? " · Virtual" : ""));
             else sub=(flag(src,"muted") ? "Muted · " : QString())+str(src,"endpoint");
             if (!(str(src,"sourceName")+" "+str(src,"exe")+" "+sub).contains(query,Qt::CaseInsensitive)) continue;
             src["sub"]=sub;

@@ -96,6 +96,8 @@ public:
     Json getFullStateJson();
     Json getMetersJson();
     void setWindowVisible(bool visible);
+    void requestDeviceRefresh();
+    uint64_t getCachedEndpoints(std::vector<Endpoint>& outputs, std::vector<Endpoint>& inputs) const;
 
     // Readiness query (for console/verification harness)
     bool isRouteRunning(const std::string& id) const;
@@ -107,6 +109,7 @@ public:
 
     // Exposed for unit tests
     static uint64_t parseNumericRouteId(const std::string& id);
+    static bool isDirectCableLoop(std::wstring_view srcName, std::wstring_view dstName);
     static bool isFeedbackOrLoopRisk(SourceKind kind, std::wstring_view srcName, std::wstring_view dstName);
 
 private:

@@ -1,5 +1,6 @@
 #import "RouteState.h"
 #import "AudioGraph.h"
+#import "CableManager.h"
 
 #include <cmath>
 
@@ -94,17 +95,66 @@ NSDictionary *readState(NSURL *url, BOOL *future = nullptr) {
     return doc;
 }
 
+NSString *canonicalCableId(NSString *uid) {
+    NSString *lower = uid.lowercaseString;
+    if (![lower hasPrefix:@"com.patchribbon.cable."]) return nil;
+    NSString *rest = [lower substringFromIndex:@"com.patchribbon.cable.".length];
+    NSRange dot = [rest rangeOfString:@"."];
+    NSString *slot = dot.location == NSNotFound ? rest : [rest substringToIndex:dot.location];
+    return slot.length ? [@"com.patchribbon.cable." stringByAppendingString:slot] : nil;
+}
+
 NSSet<NSString *> *devicePath(NSString *uid, NSDictionary<NSString *, NSArray *> *members) {
     NSMutableSet *path = [NSMutableSet set];
+    if (!uid.length) return path;
     NSMutableArray *remaining = [NSMutableArray arrayWithObject:uid];
     while (remaining.count) {
         NSString *entry = remaining.lastObject;
         [remaining removeLastObject];
         if ([path containsObject:entry]) continue;
         [path addObject:entry];
+        NSString *cableBase = canonicalCableId(entry);
+        if (cableBase.length) [path addObject:cableBase];
         if (members[entry]) [remaining addObjectsFromArray:members[entry]];
     }
     return path;
+}
+
+NSDictionary *fallbackCableStatus(NSArray *outputs, NSArray *inputs) {
+    NSMutableArray *patchCables = [NSMutableArray array];
+    NSMutableArray *thirdParty = [NSMutableArray array];
+    NSMutableSet *seenPatch = [NSMutableSet set];
+    NSMutableSet *seenThird = [NSMutableSet set];
+    for (NSDictionary *ep in [outputs arrayByAddingObjectsFromArray:inputs]) {
+        NSString *uid = string(ep[@"id"]);
+        if (!uid.length) continue;
+        if ([ep[@"isPatchRibbonCable"] boolValue] || [uid hasPrefix:@"com.patchribbon.cable."]) {
+            if ([seenPatch containsObject:uid]) continue;
+            [seenPatch addObject:uid];
+            [patchCables addObject:@{
+                @"id": uid, @"name": string(ep[@"name"]),
+                @"playbackId": uid, @"captureId": uid,
+                @"channels": ep[@"channels"] ?: @2, @"sampleRate": ep[@"sampleRate"] ?: @48000,
+                @"online": @YES,
+            }];
+        } else if ([ep[@"isVirtual"] boolValue] && ![seenThird containsObject:uid]) {
+            [seenThird addObject:uid];
+            [thirdParty addObject:@{
+                @"name": string(ep[@"name"]), @"playbackId": uid, @"captureId": uid,
+                @"channels": ep[@"channels"] ?: @2, @"healthy": @YES, @"warning": @"",
+            }];
+        }
+    }
+    return @{
+        @"platform": @"macos", @"installed": @NO, @"active": @(patchCables.count > 0),
+        @"bundledAvailable": @NO, @"signingStatus": @"not_bundled", @"version": @"0.5.0",
+        @"cableCount": @2, @"maxCables": @4, @"channelsPerCable": @2,
+        @"supportedSampleRates": @[@44100, @48000, @88200, @96000, @176400, @192000],
+        @"supportedBitDepths": @[@16, @24, @32],
+        @"patchRibbonCables": patchCables, @"thirdPartyCables": thirdParty,
+        @"statusText": @"Virtual cable add-on unavailable in verify harness.",
+        @"actionHint": @"", @"busy": @NO, @"lastError": @"",
+    };
 }
 
 NSArray<NSDictionary *> *safeRoutes(NSArray<NSDictionary *> *routes, NSArray<NSDictionary *> *previous,
@@ -201,8 +251,31 @@ NSArray<NSDictionary *> *safeRoutes(NSArray<NSDictionary *> *routes, NSArray<NSD
             }
         }
         [self refreshInventory];
+#ifndef PATCH_RIBBON_VERIFY
+        Class cableClass = NSClassFromString(@"PRCableManager");
+        if (cableClass) {
+            id<PRCableManaging> manager = [[cableClass alloc] init];
+            manager.readOnly = !asynchronous;
+            self.cables = manager;
+        }
+#endif
     }
     return self;
+}
+
+- (void)setCables:(id<PRCableManaging>)cables {
+    _cables = cables;
+    if (_cables) {
+        __weak PRRouteState *weakSelf = self;
+        _cables.onStatusChange = ^{
+            [weakSelf noteCableStatusChanged];
+        };
+    }
+}
+
+- (void)noteCableStatusChanged {
+    ++_revision;
+    [self refreshInventory];
 }
 
 - (BOOL)isSafeMuted { return _safeMuted; }
@@ -368,6 +441,28 @@ NSArray<NSDictionary *> *safeRoutes(NSArray<NSDictionary *> *routes, NSArray<NSD
             _activeSlot = 0;
             _sceneModified = NO;
         }
+    } else if ([cmd isEqual:@"installCableAddon"]) {
+        if (!_cables) return NO;
+        BOOL started = [_cables installWithCableCount:message[@"cableCount"]
+                                     channelsPerCable:message[@"channelsPerCable"]];
+        ++_revision;
+        return started;
+    } else if ([cmd isEqual:@"configureCableAddon"]) {
+        if (!_cables) return NO;
+        BOOL started = [_cables configureWithCableCount:message[@"cableCount"]
+                                       channelsPerCable:message[@"channelsPerCable"]];
+        ++_revision;
+        return started;
+    } else if ([cmd isEqual:@"uninstallCableAddon"]) {
+        if (!_cables) return NO;
+        BOOL started = [_cables uninstall];
+        ++_revision;
+        return started;
+    } else if ([cmd isEqual:@"refreshCableStatus"]) {
+        [_cables refreshStatus];
+        [self refreshInventory];
+        ++_revision;
+        return YES;
     } else {
         return NO;
     }
@@ -446,13 +541,15 @@ NSArray<NSDictionary *> *safeRoutes(NSArray<NSDictionary *> *routes, NSArray<NSD
     }
     NSNumber *rate = @0;
     for (NSDictionary *output in outputs) if ([output[@"isDefault"] boolValue]) rate = output[@"sampleRate"];
+    NSDictionary *cableAddon = [_cables statusDictionaryWithOutputs:_outputs ?: @[] inputs:_inputs ?: @[]]
+        ?: fallbackCableStatus(_outputs ?: @[], _inputs ?: @[]);
     return @{
         @"revision": @(_revision), @"panicMute": @(_safeMuted), @"restoreOnLaunch": @(_restore),
         @"canUndo": @(_undo.count > 0), @"undoLabel": _undo.lastObject[@"label"] ?: @"",
         @"activeSceneSlot": @(_activeSlot), @"sceneModified": @(_sceneModified), @"mmcssActive": @NO,
         @"globalHotkeyActive": @(_hotkeyActive), @"engineSampleRate": rate, @"saveError": _saveError,
         @"apps": _apps ?: @[], @"inputs": _inputs ?: @[], @"outputs": outputs,
-        @"routes": routes, @"snapshots": scenes,
+        @"routes": routes, @"snapshots": scenes, @"cableAddon": cableAddon,
     };
 }
 @end

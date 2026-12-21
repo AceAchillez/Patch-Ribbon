@@ -73,6 +73,26 @@ Object destination(const Array& outputs, QString choice, QString original) {
     return outputs.isEmpty() ? Object{} : outputs.first().toObject();
 }
 
+bool isPatchCable(const Object& endpoint) {
+    return flag(endpoint, "isPatchRibbonCable");
+}
+
+QString endpointBadge(const Object& endpoint, bool bracketed) {
+    if (isPatchCable(endpoint))
+        return bracketed ? QStringLiteral(" [PATCH CABLE]") : QStringLiteral(" \u00b7 PATCH CABLE");
+    if (flag(endpoint, "isVirtual"))
+        return bracketed ? QStringLiteral(" [VIRTUAL]") : QStringLiteral(" \u00b7 VIRTUAL");
+    return {};
+}
+
+Object preferredVirtualCable(const Array& outputs) {
+    for (QJsonValue o : outputs)
+        if (isPatchCable(o.toObject())) return o.toObject();
+    for (QJsonValue o : outputs)
+        if (flag(o.toObject(), "isVirtual")) return o.toObject();
+    return {};
+}
+
 QString statusText(const Object& r) {
     const auto s = str(r,"state");
     if (s == "running") return rate(num(r,"sampleRate")) + " · ~" + QString::number(qRound(r["latencyMs"].toDouble())) + "ms";

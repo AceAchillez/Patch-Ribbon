@@ -23,10 +23,10 @@ struct StereoFrame {
     float right;
 };
 
-constexpr std::size_t kRingCapacity = 8192; // power of two (~170 ms at 48 kHz)
+constexpr std::size_t kRingCapacity = 32768; // power of two (~170 ms at 192 kHz)
 constexpr std::size_t kRingMask = kRingCapacity - 1;
 constexpr std::size_t kDefaultPrefill = 768;   // ~16 ms at 48 kHz
-constexpr std::size_t kHardLagMark = 5120;     // ~106 ms consumer-side hard reset safeguard
+constexpr std::size_t kHardLagMark = 5120;     // baseline consumer-side hard reset safeguard (scaled dynamically with targetFill)
 
 // Strict single-producer / single-consumer lock-free stereo ring buffer.
 // Producer ONLY writes `writePos`; consumer ONLY writes `readPos`.
@@ -172,7 +172,9 @@ public:
         if (producerMoved) staleBlocks = 0;
         else if (staleBlocks < 1000) ++staleBlocks;
 
-        if (avail > kHardLagMark) {
+        const std::size_t hardLagMark = std::clamp<std::size_t>(
+            std::max<std::size_t>(kHardLagMark, targetFill * 3), kHardLagMark, kRingCapacity - 1024);
+        if (avail > hardLagMark) {
             ring.dropToRecent(targetFill);
             avail = ring.available();
             smoothedFill = static_cast<double>(targetFill);

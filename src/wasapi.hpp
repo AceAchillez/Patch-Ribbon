@@ -35,7 +35,32 @@ std::wstring friendlyAudioError(HRESULT code, const wchar_t* action);
 bool endpointLost(HRESULT result);
 bool isRetryableAudioError(HRESULT result);
 bool isFloatFormat(const WAVEFORMATEX& format);
+bool isPatchRibbonCableName(std::wstring_view name);
 bool isVirtualEndpointName(std::wstring_view name);
+
+enum class PcmSampleKind {
+    Unknown = 0,
+    Float32,
+    Pcm16,
+    Pcm24Packed,
+    Pcm24In32,
+    Pcm32,
+    Pcm8
+};
+
+struct WaveFormatInfo {
+    PcmSampleKind kind = PcmSampleKind::Unknown;
+    unsigned channels = 0;
+    unsigned sampleRate = 0;
+    unsigned containerBits = 0;
+    unsigned validBits = 0;
+    unsigned blockAlign = 0;
+    bool isFloat = false;
+};
+
+WaveFormatInfo classifyWaveFormat(const WAVEFORMATEX& format, std::size_t formatBytes = sizeof(WAVEFORMATEXTENSIBLE));
+void decodePcmToFloat(PcmSampleKind kind, const BYTE* src, std::size_t frames, unsigned channels, unsigned blockAlign, float* dst);
+void encodeFloatToPcm(PcmSampleKind kind, const float* src, std::size_t frames, unsigned channels, unsigned blockAlign, BYTE* dst);
 
 class Apartment {
 public:
@@ -76,8 +101,11 @@ struct Endpoint {
     bool isCapture = false;
     bool isDefault = false;
     bool isVirtual = false;
+    bool isPatchRibbonCable = false;
+    bool isFloat = true;
     unsigned channels = 2;
     unsigned sampleRate = 48000;
+    unsigned bitDepth = 32;
 };
 
 struct Session {
@@ -145,6 +173,7 @@ public:
     ~Renderer();
     void start();
     UINT32 available() const;
+    void writeFloatFrames(BYTE* dst, const float* interleavedFloat, UINT32 frames) const;
 
     Handle event = makeEvent();
     ComPtr<IAudioClient> client;
@@ -153,6 +182,9 @@ public:
     DWORD mixRate = 0;
     unsigned renderRate = sampleRate;
     unsigned renderChannels = 2;
+    unsigned renderBitDepth = 32;
+    unsigned bytesPerFrame = sizeof(Stereo);
+    PcmSampleKind sampleKind = PcmSampleKind::Float32;
     REFERENCE_TIME streamLatency = 0;
 };
 
@@ -161,6 +193,7 @@ public:
     explicit CaptureDevice(IMMDevice* device, unsigned targetRate = engineSampleRate);
     ~CaptureDevice();
     void start();
+    void decodeToFloat(const BYTE* src, UINT32 frames, float* outInterleaved) const;
 
     Handle event = makeEvent();
     ComPtr<IAudioClient> client;
@@ -168,5 +201,8 @@ public:
     UINT32 bufferFrames = 0;
     unsigned channels = 2;
     unsigned rate = engineSampleRate;
+    unsigned bitDepth = 32;
+    unsigned bytesPerFrame = sizeof(Stereo);
+    PcmSampleKind sampleKind = PcmSampleKind::Float32;
 };
 }

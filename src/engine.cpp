@@ -1,5 +1,7 @@
 #include "engine.hpp"
+#include "cable_manager.hpp"
 
+#include <ksmedia.h>
 #include <shlobj.h>
 #include <tlhelp32.h>
 
@@ -21,6 +23,7 @@ inline float dbToLinear(float db) {
 }
 
 inline float softLimit(float x) {
+    if (!std::isfinite(x)) return 0.0f;
     const float ax = std::abs(x);
     if (ax <= 0.98f) return x;
     return (x > 0.0f ? 1.0f : -1.0f) * (0.98f + 0.02f * std::tanh((ax - 0.98f) / 0.02f));
@@ -405,6 +408,8 @@ private:
         }
     }
 
+    enum class LoopbackFormat { Float32, Pcm32, Pcm16 };
+
     void runLoopback(bool wholeSystem) {
         Handle process;
         if (!wholeSystem) {
@@ -441,33 +446,10 @@ private:
                 if (!captureClient) return;
 
                 const auto capEvent = makeEvent();
-                bool useFloat = true;
                 WAVEFORMATEX floatFmt = floatStereoFormat(engineSampleRate);
                 HRESULT hr = captureClient->Initialize(AUDCLNT_SHAREMODE_SHARED,
                     AUDCLNT_STREAMFLAGS_LOOPBACK | AUDCLNT_STREAMFLAGS_EVENTCALLBACK, 0, 0, &floatFmt, nullptr);
-                if (FAILED(hr)) {
-                    // Fresh activation for PCM fallback (WASAPI forbids re-Initialize on failed client)
-                    const auto pcmClient = wholeSystem
-                        ? activateSystemLoopbackCapture(stopEvent.get())
-                        : activateProcessCapture(pid, stopEvent.get());
-                    if (!pcmClient) return;
-                    useFloat = false;
-                    constexpr WORD bytesPerFrame = 2 * sizeof(std::int16_t);
-                    WAVEFORMATEX pcmFmt{WAVE_FORMAT_PCM, 2, engineSampleRate,
-                        engineSampleRate * bytesPerFrame, bytesPerFrame, 16, 0};
-                    check(pcmClient->Initialize(AUDCLNT_SHAREMODE_SHARED,
-                        AUDCLNT_STREAMFLAGS_LOOPBACK | AUDCLNT_STREAMFLAGS_EVENTCALLBACK, 0, 0, &pcmFmt, nullptr),
-                        L"Initialize app capture");
-                    check(pcmClient->SetEventHandle(capEvent.get()), L"Set capture event");
-                    ComPtr<IAudioCaptureClient> capture;
-                    check(pcmClient->GetService(IID_PPV_ARGS(&capture)), L"Get capture service");
-                    scratch.resize(8192); // Only PCM conversion needs a copy.
-                    check(pcmClient->Start(), L"Start app capture");
-                    streamRate.store(engineSampleRate, std::memory_order_relaxed);
-                    backoffMs = 500;
-                    setNodeStatus(RouteState::Running, wholeSystem ? L"Capturing system audio" : L"Capturing app audio");
-                    if (pumpLoopback(pcmClient.Get(), capture.Get(), capEvent.get(), process.get(), false, scratch)) return;
-                } else {
+                if (SUCCEEDED(hr)) {
                     check(captureClient->SetEventHandle(capEvent.get()), L"Set capture event");
                     ComPtr<IAudioCaptureClient> capture;
                     check(captureClient->GetService(IID_PPV_ARGS(&capture)), L"Get capture service");
@@ -475,7 +457,63 @@ private:
                     streamRate.store(engineSampleRate, std::memory_order_relaxed);
                     backoffMs = 500;
                     setNodeStatus(RouteState::Running, wholeSystem ? L"Capturing system audio" : L"Capturing app audio");
-                    if (pumpLoopback(captureClient.Get(), capture.Get(), capEvent.get(), process.get(), true, scratch)) return;
+                    if (pumpLoopback(captureClient.Get(), capture.Get(), capEvent.get(), process.get(),
+                            LoopbackFormat::Float32, scratch)) return;
+                } else {
+                    // Fresh activation for 32-bit PCM fallback (preserves 24/32-bit dynamic range before 16-bit fallback)
+                    const auto pcm32Client = wholeSystem
+                        ? activateSystemLoopbackCapture(stopEvent.get())
+                        : activateProcessCapture(pid, stopEvent.get());
+                    if (!pcm32Client) return;
+                    WAVEFORMATEXTENSIBLE pcm32Fmt{};
+                    pcm32Fmt.Format.wFormatTag = WAVE_FORMAT_EXTENSIBLE;
+                    pcm32Fmt.Format.nChannels = 2;
+                    pcm32Fmt.Format.nSamplesPerSec = engineSampleRate;
+                    pcm32Fmt.Format.wBitsPerSample = 32;
+                    pcm32Fmt.Format.nBlockAlign = 2 * sizeof(std::int32_t);
+                    pcm32Fmt.Format.nAvgBytesPerSec = engineSampleRate * pcm32Fmt.Format.nBlockAlign;
+                    pcm32Fmt.Format.cbSize = sizeof(WAVEFORMATEXTENSIBLE) - sizeof(WAVEFORMATEX);
+                    pcm32Fmt.Samples.wValidBitsPerSample = 32;
+                    pcm32Fmt.dwChannelMask = SPEAKER_FRONT_LEFT | SPEAKER_FRONT_RIGHT;
+                    pcm32Fmt.SubFormat = KSDATAFORMAT_SUBTYPE_PCM;
+
+                    hr = pcm32Client->Initialize(AUDCLNT_SHAREMODE_SHARED,
+                        AUDCLNT_STREAMFLAGS_LOOPBACK | AUDCLNT_STREAMFLAGS_EVENTCALLBACK, 0, 0,
+                        reinterpret_cast<const WAVEFORMATEX*>(&pcm32Fmt), nullptr);
+                    if (SUCCEEDED(hr)) {
+                        check(pcm32Client->SetEventHandle(capEvent.get()), L"Set capture event");
+                        ComPtr<IAudioCaptureClient> capture;
+                        check(pcm32Client->GetService(IID_PPV_ARGS(&capture)), L"Get capture service");
+                        scratch.resize(8192);
+                        check(pcm32Client->Start(), L"Start app capture");
+                        streamRate.store(engineSampleRate, std::memory_order_relaxed);
+                        backoffMs = 500;
+                        setNodeStatus(RouteState::Running, wholeSystem ? L"Capturing system audio" : L"Capturing app audio");
+                        if (pumpLoopback(pcm32Client.Get(), capture.Get(), capEvent.get(), process.get(),
+                                LoopbackFormat::Pcm32, scratch)) return;
+                    } else {
+                        // Final 16-bit PCM fallback (WASAPI forbids re-Initialize on failed client)
+                        const auto pcm16Client = wholeSystem
+                            ? activateSystemLoopbackCapture(stopEvent.get())
+                            : activateProcessCapture(pid, stopEvent.get());
+                        if (!pcm16Client) return;
+                        constexpr WORD bytesPerFrame = 2 * sizeof(std::int16_t);
+                        WAVEFORMATEX pcmFmt{WAVE_FORMAT_PCM, 2, engineSampleRate,
+                            engineSampleRate * bytesPerFrame, bytesPerFrame, 16, 0};
+                        check(pcm16Client->Initialize(AUDCLNT_SHAREMODE_SHARED,
+                            AUDCLNT_STREAMFLAGS_LOOPBACK | AUDCLNT_STREAMFLAGS_EVENTCALLBACK, 0, 0, &pcmFmt, nullptr),
+                            L"Initialize app capture");
+                        check(pcm16Client->SetEventHandle(capEvent.get()), L"Set capture event");
+                        ComPtr<IAudioCaptureClient> capture;
+                        check(pcm16Client->GetService(IID_PPV_ARGS(&capture)), L"Get capture service");
+                        scratch.resize(8192);
+                        check(pcm16Client->Start(), L"Start app capture");
+                        streamRate.store(engineSampleRate, std::memory_order_relaxed);
+                        backoffMs = 500;
+                        setNodeStatus(RouteState::Running, wholeSystem ? L"Capturing system audio" : L"Capturing app audio");
+                        if (pumpLoopback(pcm16Client.Get(), capture.Get(), capEvent.get(), process.get(),
+                                LoopbackFormat::Pcm16, scratch)) return;
+                    }
                 }
             } catch (const AudioError& e) {
                 if (!isRetryableAudioError(e.code)) {
@@ -493,7 +531,7 @@ private:
 
     // Returns true if worker should exit cleanly, false if it should retry
     bool pumpLoopback(IAudioClient* client, IAudioCaptureClient* capture, HANDLE capEvent,
-        HANDLE process, bool isFloat, std::vector<StereoFrame>& scratch) {
+        HANDLE process, LoopbackFormat fmt, std::vector<StereoFrame>& scratch) {
         std::vector<HANDLE> waitHandles;
         waitHandles.push_back(stopEvent.get());
         waitHandles.push_back(capEvent);
@@ -530,8 +568,18 @@ private:
                 const bool disc = (flags & AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY) != 0;
                 if (flags & AUDCLNT_BUFFERFLAGS_SILENT) {
                     pushStereoToAll(nullptr, frames, disc, engineSampleRate);
-                } else if (isFloat) {
+                } else if (fmt == LoopbackFormat::Float32) {
                     pushStereoToAll(reinterpret_cast<const StereoFrame*>(data), frames, disc, engineSampleRate);
+                } else if (fmt == LoopbackFormat::Pcm32) {
+                    const std::size_t n = std::min<std::size_t>(frames, scratch.size());
+                    const auto* pcm = reinterpret_cast<const std::int32_t*>(data);
+                    for (std::size_t i = 0; i < n; ++i) {
+                        scratch[i] = {
+                            static_cast<float>(static_cast<double>(pcm[i * 2]) * (1.0 / 2147483648.0)),
+                            static_cast<float>(static_cast<double>(pcm[i * 2 + 1]) * (1.0 / 2147483648.0))
+                        };
+                    }
+                    pushStereoToAll(scratch.data(), n, disc, engineSampleRate);
                 } else {
                     const std::size_t n = std::min<std::size_t>(frames, scratch.size());
                     const auto* pcm = reinterpret_cast<const std::int16_t*>(data);
@@ -548,6 +596,7 @@ private:
     void runCaptureDevice() {
         auto enumerator = makeEnumerator();
         std::vector<StereoFrame> scratch;
+        std::vector<float> decodeScratch;
         DWORD backoffMs = 400;
 
         while (WaitForSingleObject(stopEvent.get(), 0) == WAIT_TIMEOUT) {
@@ -560,6 +609,9 @@ private:
                 auto device = openEndpoint(enumerator.Get(), captureEndpointId);
                 CaptureDevice cap(device.Get(), engineSampleRate);
                 scratch.resize(cap.bufferFrames);
+                if (cap.sampleKind != PcmSampleKind::Float32) {
+                    decodeScratch.resize(static_cast<std::size_t>(cap.bufferFrames) * std::max(1u, cap.channels));
+                }
                 streamRate.store(cap.rate, std::memory_order_relaxed);
                 streamChannels.store(cap.channels, std::memory_order_relaxed);
                 cap.start();
@@ -592,7 +644,17 @@ private:
                         check(cap.capture->GetBuffer(&data, &frames, &flags, nullptr, nullptr), L"Read capture samples");
                         const bool disc = (flags & AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY) != 0;
                         const bool silent = (flags & AUDCLNT_BUFFERFLAGS_SILENT) != 0;
-                        pushInterleavedToAll(reinterpret_cast<const float*>(data), frames, cap.channels,
+                        const float* floatData = nullptr;
+                        const std::size_t safeFrames = std::min<std::size_t>(frames, scratch.size());
+                        if (!silent && data && safeFrames > 0) {
+                            if (cap.sampleKind == PcmSampleKind::Float32) {
+                                floatData = reinterpret_cast<const float*>(data);
+                            } else {
+                                cap.decodeToFloat(data, static_cast<UINT32>(safeFrames), decodeScratch.data());
+                                floatData = decodeScratch.data();
+                            }
+                        }
+                        pushInterleavedToAll(floatData, safeFrames, cap.channels,
                             silent, disc, cap.rate, scratch);
                         check(cap.capture->ReleaseBuffer(frames), L"Release capture packet");
                     }
@@ -767,7 +829,20 @@ private:
                             continue;
                         }
 
-                        const std::size_t nFrames = std::min<std::size_t>(frames, routeScratch.size());
+                        // Bound chunk size when downsampling high-rate streams (88.2/96/176.4/192 kHz)
+                        // so source-domain minNeeded never exceeds ring prefill capacity.
+                        double maxRatio = 1.0;
+                        for (const auto& f : list->feeds) {
+                            const unsigned sRate = f->srcStreamRate.load(std::memory_order_relaxed);
+                            if (outRate > 0 && sRate > outRate) {
+                                maxRatio = std::max(maxRatio, static_cast<double>(sRate) / static_cast<double>(outRate));
+                            }
+                        }
+                        const std::size_t maxSafeFrames = (maxRatio > 1.01)
+                            ? std::max<std::size_t>(64, static_cast<std::size_t>((kRingCapacity / 2 - 64) / maxRatio))
+                            : routeScratch.size();
+                        const std::size_t nFrames = std::min<std::size_t>({
+                            static_cast<std::size_t>(frames), routeScratch.size(), maxSafeFrames});
                         const std::size_t totalSamples = nFrames * outCh;
                         std::fill_n(mixScratch.data(), totalSamples, 0.0f);
 
@@ -779,11 +854,19 @@ private:
                             const bool retiring = f->retiring.load(std::memory_order_acquire);
                             const bool active = f->enabled.load(std::memory_order_relaxed) && !retiring;
 
-                            // Configure resampler if stream rate changed
+                            // Configure resampler if stream rate changed (prefill scaled to source-rate domain)
                             const unsigned sRate = f->srcStreamRate.load(std::memory_order_relaxed);
                             if (f->configuredSrcRate != sRate || f->configuredDstRate != outRate) {
-                                const std::size_t prefill = std::max<std::size_t>(kDefaultPrefill,
-                                    static_cast<std::size_t>(renderer.bufferFrames) + 256);
+                                const double ratio = (outRate > 0 && sRate > 0)
+                                    ? (static_cast<double>(sRate) / static_cast<double>(outRate))
+                                    : 1.0;
+                                const std::size_t neededSrc = static_cast<std::size_t>(
+                                    std::ceil(static_cast<double>(renderer.bufferFrames) * ratio));
+                                const std::size_t marginSrc = std::max<std::size_t>(
+                                    256, static_cast<std::size_t>(std::ceil(256.0 * ratio)));
+                                const std::size_t prefill = std::clamp<std::size_t>(
+                                    std::max<std::size_t>(kDefaultPrefill, neededSrc + marginSrc),
+                                    256, kRingCapacity / 4);
                                 f->resampler.configure(sRate, outRate, prefill);
                                 f->configuredSrcRate = sRate;
                                 f->configuredDstRate = outRate;
@@ -891,16 +974,15 @@ private:
                                 L"Release silent buffer");
                             masterMeter.report(0.0f, 0.0f, 0.0f, 0.0f);
                         } else {
-                            auto* dst = reinterpret_cast<float*>(outBuf);
                             float mPeakL = 0.0f, mPeakR = 0.0f;
                             double mSqL = 0.0, mSqR = 0.0;
                             bool preLimiterOverload = false;
 
-                            // Pre-limiter bus clip across ALL routed channels + soft-limiting
+                            // Pre-limiter bus clip across ALL routed channels + soft-limiting in float scratch
                             for (std::size_t i = 0; i < totalSamples; ++i) {
                                 const float pre = mixScratch[i];
                                 if (std::abs(pre) > 0.999f) preLimiterOverload = true;
-                                dst[i] = softLimit(pre);
+                                mixScratch[i] = softLimit(pre);
                             }
                             if (preLimiterOverload) busClipped.store(true, std::memory_order_relaxed);
 
@@ -908,7 +990,7 @@ private:
                             for (std::size_t i = 0; i < nFrames; ++i) {
                                 float frameL = 0.0f, frameR = 0.0f;
                                 for (unsigned c = 0; c < outCh; ++c) {
-                                    const float s = dst[i * outCh + c];
+                                    const float s = mixScratch[i * outCh + c];
                                     if ((c & 1u) == 0) frameL = std::max(frameL, std::abs(s));
                                     else frameR = std::max(frameR, std::abs(s));
                                 }
@@ -918,6 +1000,7 @@ private:
                                 mSqL += static_cast<double>(frameL) * frameL;
                                 mSqR += static_cast<double>(frameR) * frameR;
                             }
+                            renderer.writeFloatFrames(outBuf, mixScratch.data(), static_cast<UINT32>(nFrames));
                             check(renderer.render->ReleaseBuffer(static_cast<UINT32>(nFrames), 0), L"Submit mixed samples");
                             masterMeter.report(mPeakL, mPeakR,
                                 static_cast<float>(std::sqrt(mSqL / nFrames)),
@@ -962,10 +1045,31 @@ uint64_t RoutingEngine::parseNumericRouteId(const std::string& id) {
     return val;
 }
 
+bool RoutingEngine::isDirectCableLoop(std::wstring_view srcName, std::wstring_view dstName) {
+    if (isPatchRibbonCableName(srcName) || isPatchRibbonCableName(dstName)) {
+        return CableManager::isSamePatchRibbonCablePair(srcName, dstName);
+    }
+    auto vbDesignator = [](std::wstring_view name) -> wchar_t {
+        const std::wstring low = toLowerW(name);
+        const auto pos = low.find(L"cable-");
+        if (pos != std::wstring::npos && pos + 6 < low.size() && std::iswalnum(low[pos + 6])) {
+            return low[pos + 6];
+        }
+        return L'\0';
+    };
+    const wchar_t vbSrc = vbDesignator(srcName);
+    const wchar_t vbDst = vbDesignator(dstName);
+    if (vbSrc != L'\0' || vbDst != L'\0') {
+        return (vbSrc == vbDst) && containsI(srcName, L"out") && containsI(dstName, L"in");
+    }
+    if (containsI(srcName, L"cable out") && containsI(dstName, L"cable in")) return true;
+    return false;
+}
+
 bool RoutingEngine::isFeedbackOrLoopRisk(SourceKind kind, std::wstring_view srcName, std::wstring_view dstName) {
     if (kind == SourceKind::CaptureDevice || kind == SourceKind::SystemAudio) return true;
-    // Extra safety: virtual cable output back into matching virtual cable input
-    if (containsI(srcName, L"cable out") && containsI(dstName, L"cable in")) return true;
+    // Extra safety: virtual cable output back into matching virtual cable input (allows cross-cable A -> B chaining)
+    if (isDirectCableLoop(srcName, dstName)) return true;
     if (containsI(srcName, L"voicemeeter") && containsI(dstName, L"voicemeeter")) return true;
     if (containsI(srcName, L"stereo mix")) return true;
     return false;
@@ -1010,6 +1114,18 @@ void RoutingEngine::notifyTopologyChanged() {
 
 void RoutingEngine::setWindowVisible(bool visible) {
     if (windowVisible.exchange(visible) != visible) notifyTopologyChanged();
+}
+
+void RoutingEngine::requestDeviceRefresh() {
+    deviceEventGen.fetch_add(1, std::memory_order_release);
+    SetEvent(wakeControlEvent.get());
+}
+
+uint64_t RoutingEngine::getCachedEndpoints(std::vector<Endpoint>& outputs, std::vector<Endpoint>& inputs) const {
+    std::lock_guard lock(mutex);
+    outputs = cachedOutputs;
+    inputs = cachedInputs;
+    return deviceEventGen.load(std::memory_order_acquire);
 }
 
 void RoutingEngine::advanceIdFloorLocked(const std::vector<RouteConfig>& list) {
@@ -1060,7 +1176,8 @@ void RoutingEngine::controlLoop() {
             bool idle = false;
             if (!windowVisible.load()) {
                 std::lock_guard lock(mutex);
-                idle = routes.empty() && !stateDirty;
+                idle = routes.empty() && !stateDirty &&
+                    (deviceEventGen.load(std::memory_order_acquire) == lastGeneration);
             }
             if (idle) {
                 refreshAt = 0;
@@ -1937,8 +2054,11 @@ Json RoutingEngine::getFullStateJson() {
         o["name"] = ep.name;
         o["channels"] = ep.channels;
         o["sampleRate"] = ep.sampleRate;
+        o["bitDepth"] = ep.bitDepth;
+        o["isFloat"] = ep.isFloat;
         o["isDefault"] = ep.isDefault;
         o["isVirtual"] = ep.isVirtual;
+        o["isPatchRibbonCable"] = ep.isPatchRibbonCable;
         auto dn = destNodes.find(ep.id);
         o["busClipped"] = (dn != destNodes.end()) ? dn->second->busClipped.load(std::memory_order_relaxed) : false;
         o["anySolo"] = (dn != destNodes.end()) ? dn->second->anySolo.load(std::memory_order_acquire) : false;
@@ -1952,8 +2072,11 @@ Json RoutingEngine::getFullStateJson() {
         i["name"] = ep.name;
         i["channels"] = ep.channels;
         i["sampleRate"] = ep.sampleRate;
+        i["bitDepth"] = ep.bitDepth;
+        i["isFloat"] = ep.isFloat;
         i["isDefault"] = ep.isDefault;
         i["isVirtual"] = ep.isVirtual;
+        i["isPatchRibbonCable"] = ep.isPatchRibbonCable;
         insArr.push(std::move(i));
     }
 

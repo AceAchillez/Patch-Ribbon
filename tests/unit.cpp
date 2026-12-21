@@ -1,3 +1,4 @@
+#include "cable_manager.hpp"
 #include "dsp.hpp"
 #include "engine.hpp"
 #include "json.hpp"
@@ -138,6 +139,106 @@ void testNominalRateConversion() {
     std::cout << "[PASS] Nominal rate conversion (44.1 -> 48 kHz)\n";
 }
 
+// 3b. Multi-resolution & extreme cross-rate conversion reliability across 44.1..192 kHz
+void testMultiResolutionCrossRates() {
+    struct RatePair { unsigned src; unsigned dst; };
+    const RatePair pairs[] = {
+        {44100, 44100}, {48000, 48000}, {88200, 88200},
+        {96000, 96000}, {176400, 176400}, {192000, 192000},
+        {48000, 96000}, {96000, 48000},
+        {44100, 88200}, {88200, 44100},
+        {88200, 48000}, {176400, 44100},
+        {192000, 44100}, {44100, 192000},
+        {192000, 48000}, {48000, 192000}
+    };
+    constexpr double tau = 2.0 * std::numbers::pi;
+    constexpr double freq = 1000.0;
+
+    for (const auto& pair : pairs) {
+        // Use 5 ms blocks so even 192 kHz (960 frames/block) stays well inside the 8192-frame ring.
+        const std::size_t outFrames = std::max<std::size_t>(128, pair.dst / 200);
+        const double inPerBlock = static_cast<double>(outFrames) * static_cast<double>(pair.src) / static_cast<double>(pair.dst);
+        const std::size_t minNeeded = static_cast<std::size_t>(std::ceil(inPerBlock)) + AdaptiveResampler::kTaps;
+        const std::size_t prefill = std::clamp<std::size_t>(minNeeded + 512, kDefaultPrefill, kRingCapacity / 2 - 256);
+
+        StereoRing ring;
+        AdaptiveResampler resampler;
+        resampler.configure(pair.src, pair.dst, prefill);
+        std::atomic<unsigned> ov{0}, un{0}, hr{0};
+        std::vector<StereoFrame> inBuf, outBuf(outFrames);
+
+        std::size_t srcIdx = 0;
+        double frac = 0.0;
+        double peak = 0.0;
+        bool sawSteadyAudio = false;
+        const std::size_t blocks = 120; // 0.6 s per rate pair
+
+        // Pre-fill just above targetFill so the very first pull starts primed smoothly.
+        const std::size_t primeCount = prefill + 64;
+        inBuf.resize(primeCount);
+        for (std::size_t i = 0; i < primeCount; ++i) {
+            const float s = static_cast<float>(0.5 * std::sin(tau * freq * static_cast<double>(srcIdx++) / static_cast<double>(pair.src)));
+            inBuf[i] = {s, -s};
+        }
+        ring.push(inBuf.data(), primeCount, ov);
+
+        for (std::size_t b = 0; b < blocks; ++b) {
+            frac += inPerBlock;
+            const std::size_t nIn = static_cast<std::size_t>(frac);
+            frac -= static_cast<double>(nIn);
+            inBuf.resize(nIn);
+            for (std::size_t i = 0; i < nIn; ++i) {
+                const float s = static_cast<float>(0.5 * std::sin(tau * freq * static_cast<double>(srcIdx++) / static_cast<double>(pair.src)));
+                inBuf[i] = {s, -s};
+            }
+            ring.push(inBuf.data(), nIn, ov);
+            const auto res = resampler.pull(ring, outBuf.data(), outFrames, un, hr);
+            for (const auto& f : outBuf) {
+                require(std::isfinite(f.left) && std::isfinite(f.right), "Resampler emitted NaN or Inf");
+                if (b > 30 && res.hasAudio) {
+                    peak = std::max<double>(peak, std::abs(f.left));
+                    sawSteadyAudio = true;
+                }
+            }
+        }
+        require(ov.load() == 0 && un.load() == 0 && hr.load() == 0,
+            "Multi-resolution cross-rate conversion had overrun, underrun, or hard reset");
+        require(sawSteadyAudio && peak > 0.42 && peak < 0.58,
+            "Multi-resolution 1 kHz tone passband outside tolerance");
+    }
+    std::cout << "[PASS] Multi-resolution & extreme cross-rate conversion (44.1..192 kHz, 16 pairs)\n";
+
+    // High-resolution 192 kHz -> 44.1 kHz real-world 20 ms callback bursts (3840-frame capture -> 882-frame render)
+    {
+        StereoRing burstRing;
+        AdaptiveResampler burstResampler;
+        burstResampler.configure(192000, 44100, 4608);
+        std::atomic<unsigned> ov{0}, un{0}, hr{0};
+        constexpr double burstTau = 2.0 * std::numbers::pi;
+        std::size_t srcIdx = 0;
+        std::vector<StereoFrame> inBurst(3840), outBlock(882);
+        double maxPeak = 0.0;
+        for (int iter = 0; iter < 60; ++iter) {
+            for (std::size_t i = 0; i < inBurst.size(); ++i) {
+                const float s = static_cast<float>(0.5 * std::sin(burstTau * 1000.0 * static_cast<double>(srcIdx++) / 192000.0));
+                inBurst[i] = {s, -s};
+            }
+            burstRing.push(inBurst.data(), inBurst.size(), ov);
+            const auto res = burstResampler.pull(burstRing, outBlock.data(), outBlock.size(), un, hr);
+            if (iter >= 10 && res.hasAudio) {
+                for (const auto& f : outBlock) {
+                    require(std::isfinite(f.left) && std::isfinite(f.right), "Non-finite output in 20 ms 192->44.1 burst");
+                    maxPeak = std::max<double>(maxPeak, std::abs(f.left));
+                }
+            }
+        }
+        require(ov.load() == 0 && un.load() == 0 && hr.load() == 0,
+            "192 kHz -> 44.1 kHz 20 ms bursts must have zero overruns, underruns, or hard resets");
+        require(maxPeak > 0.42 && maxPeak < 0.58, "192 kHz -> 44.1 kHz 20 ms burst tone amplitude out of range");
+        std::cout << "[PASS] 192 kHz -> 44.1 kHz 20 ms burst headroom (3840-frame packets, zero hard resets)\n";
+    }
+}
+
 // 4. Route ID uniqueness across save -> restart -> recall -> add, plus atomic .bak recovery
 void testRouteIdsAndAtomicBackup() {
     const auto tmpDir = std::filesystem::temp_directory_path() / "patch_ribbon_unit_test";
@@ -223,6 +324,51 @@ void testGuardAndJson() {
     require(!RoutingEngine::isFeedbackOrLoopRisk(SourceKind::App, L"Spotify", L"Headphones"),
         "Normal app route must not trigger feedback guard");
 
+    // Patch Ribbon Cable naming & pair-aware feedback guard
+    require(isPatchRibbonCableName(L"Patch Ribbon Cable A In"), "Patch Ribbon Cable A In should be recognized");
+    require(isPatchRibbonCableName(L"Patch Ribbon Cable B Out"), "Patch Ribbon Cable B Out should be recognized");
+    require(isVirtualEndpointName(L"Patch Ribbon Cable A In"), "Patch Ribbon Cable must also flag isVirtual");
+    require(!isPatchRibbonCableName(L"CABLE Input (VB-Audio Virtual Cable)"), "VB-CABLE must not flag as Patch Ribbon Cable");
+    require(CableManager::isSamePatchRibbonCablePair(L"Patch Ribbon Cable A Out", L"Patch Ribbon Cable A In"),
+        "Cable A Out -> Cable A In must be detected as same-cable pair");
+    require(!CableManager::isSamePatchRibbonCablePair(L"Patch Ribbon Cable A Out", L"Patch Ribbon Cable B In"),
+        "Cable A Out -> Cable B In must NOT be flagged as same-cable pair");
+    require(RoutingEngine::isDirectCableLoop(L"Patch Ribbon Cable A Out", L"Patch Ribbon Cable A In"),
+        "Direct cable loop must trigger for Cable A -> Cable A");
+    require(!RoutingEngine::isDirectCableLoop(L"Patch Ribbon Cable A Out", L"Patch Ribbon Cable B In"),
+        "Cross-cable chaining Cable A -> Cable B must NOT trigger direct loop");
+    require(RoutingEngine::isFeedbackOrLoopRisk(SourceKind::App, L"Patch Ribbon Cable A Out", L"Patch Ribbon Cable A In"),
+        "Patch Ribbon Cable A self-loop must trigger feedback guard");
+    require(!RoutingEngine::isFeedbackOrLoopRisk(SourceKind::App, L"Patch Ribbon Cable A Out", L"Patch Ribbon Cable B In"),
+        "Cross-cable app-level check Cable A -> Cable B must not trigger direct loop");
+
+    // Multi-bit-depth WASAPI PCM encode/decode verification (16, 24-packed, 24-in-32, 32-int, 32-float + NaN/clamp)
+    {
+        const float src[4] = {0.5f, -0.5f, 1.5f, std::numeric_limits<float>::quiet_NaN()};
+        const auto checkKind = [&](PcmSampleKind kind, unsigned bytesPerSample, float tol) {
+            std::vector<BYTE> wire(2 * 2 * bytesPerSample, 0);
+            float dst[4] = {};
+            encodeFloatToPcm(kind, src, 2, 2, 2 * bytesPerSample, wire.data());
+            decodePcmToFloat(kind, wire.data(), 2, 2, 2 * bytesPerSample, dst);
+            require(std::abs(dst[0] - 0.5f) <= tol && std::abs(dst[1] + 0.5f) <= tol,
+                "PCM encode/decode precision check failed");
+            if (kind == PcmSampleKind::Float32) {
+                require(std::isfinite(dst[2]) && std::abs(dst[2] - 1.5f) <= tol,
+                    "Float32 headroom preservation failed");
+            } else {
+                require(std::isfinite(dst[2]) && dst[2] >= 0.99f && dst[2] <= 1.01f,
+                    "PCM encode/decode clamping failed");
+            }
+            require(std::isfinite(dst[3]) && dst[3] == 0.0f,
+                "PCM encode/decode NaN sanitization failed");
+        };
+        checkKind(PcmSampleKind::Float32, 4, 1e-7f);
+        checkKind(PcmSampleKind::Pcm32, 4, 1e-6f);
+        checkKind(PcmSampleKind::Pcm24In32, 4, 2e-6f);
+        checkKind(PcmSampleKind::Pcm24Packed, 3, 2e-6f);
+        checkKind(PcmSampleKind::Pcm16, 2, 1e-4f);
+    }
+
     // UTF-16 surrogate pair decoding (\uD83D\uDD0A = U+1F50A speaker emoji: F0 9F 94 8A)
     const Json j = Json::parse("\"\\uD83D\\uDD0A\"");
     const std::string utf8 = j.asString();
@@ -273,6 +419,7 @@ int main(int argc, char** argv) {
         testSpscRingStress();
         testSincDriftAndStarvation();
         testNominalRateConversion();
+        testMultiResolutionCrossRates();
         testRouteIdsAndAtomicBackup();
         testGuardAndJson();
         testHiddenSave();

@@ -25,9 +25,13 @@ Go to the [**Latest GitHub Release**](https://github.com/AceAchillez/Patch-Ribbo
 
 ### Do I Need a Virtual Audio Cable?
 - **Routing to physical speakers, headphones, USB DACs, HDMI monitors, or studio audio interfaces:** Works out of the box with zero extra software.
-- **Sending audio INTO another app (Discord, OBS Studio, Zoom, or a DAW):** Install a free virtual cable so receiving apps see a selectable virtual microphone input:
-  - **Windows:** [VB-CABLE](https://vb-audio.com/Cable/) (free)
-  - **macOS:** [BlackHole 2ch](https://existential.audio/blackhole/) (free / open-source)
+- **Sending audio INTO another app (Discord, OBS Studio, Zoom, or a DAW):** You need a virtual cable so receiving apps see a selectable virtual microphone input. Click the optional **`○ Cables`** pill in Patch Ribbon's top bar (or **Settings `⚙` → Manage Patch Cables…**):
+  - **macOS (Apple Silicon):** One-click install for the optional **Patch Ribbon Cable Add-on** (signed Core Audio HAL driver, configurable `1–4` cables at `2ch Stereo` or `8ch Multichannel`, clean uninstall anytime). You can also continue using [BlackHole 2ch](https://existential.audio/blackhole/) if preferred.
+  - **Windows 11:** Patch Ribbon includes the Cable Manager (`patch-ribbon-cable.exe`) and WaveRT driver source (`drivers/windows/PatchRibbonCable`). Loading a kernel audio driver on Secure-Boot Windows 11 requires **Microsoft WHQL / Attestation signing**, so the standard Windows installer stays no-admin and works seamlessly with free [VB-CABLE](https://vb-audio.com/Cable/) (automatically detected and surfaced in the Cables dialog and **Route to Discord / OBS** recipe). Once a signed driver folder is bundled, setup exposes an optional unchecked **Patch Ribbon Virtual Audio Cable** task.
+
+Patch Ribbon's own virtual cables display **`[PATCH CABLE]`** in output pickers, while third-party cables display **`[VIRTUAL]`**. The 4th Patch Recipe (**Route to Discord / OBS**) automatically targets a Patch Ribbon Cable (preferred) or detected virtual cable — or opens the Cables dialog if none is installed yet.
+
+Supported audio formats across Patch Ribbon and virtual cables: **16-bit, 24-bit, 32-bit integer, and 32-bit float** at **44.1 kHz, 48 kHz, 88.2 kHz, 96 kHz, 176.4 kHz, and 192 kHz**.
 
 ---
 
