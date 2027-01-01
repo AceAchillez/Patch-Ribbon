@@ -178,6 +178,18 @@ open -n -W -a "$PWD/build/macos/Patch Ribbon Verify.app" \
 
 The `live` mode uses distinct application bundle identities. Run with `live-pid` for the process-ID control. The [Mac verification log](reports/patch-ribbon-macos-dft.log) records stereo isolation, summing, continuity through route edits, and Safe Mute at the destination render callback. By default the local dev build is signed ad hoc; set `PATCH_RIBBON_SIGN_IDENTITY` to a Developer ID Application identity to enable hardened-runtime signing.
 
+### Package a macOS release
+
+On the Apple Silicon Mac mini, run these commands from Terminal in the release checkout. Use fresh build and release directories when repeating the workflow.
+
+```sh
+export PATCH_RIBBON_SIGN_IDENTITY='Developer ID Application: MARK RAYMOND LACROIX (WN46WC33WM)'
+./macos/build.sh build/release-app
+./macos/package.sh 'build/release-app/Patch Ribbon.app' build/release-dmg
+```
+
+The packaging script uses the `Roundtrip-Office-Notary` Keychain profile for the team's App Store Connect API key. It checks that the app and cable driver are signed by team `WN46WC33WM`, then submits and staples the staged app and signed disk image. The output directory contains the verified DMG, its SHA-256 checksum, and Apple’s submission receipts and logs.
+
 ### Unit tests, console utility & automated DFT audio verification (Windows)
 
 ```powershell
